@@ -2747,6 +2747,14 @@ KYTY_SYSV_ABI int VideoOutRegisterBuffers2(int handle, int set_index, int buffer
 	     attribute->aspect_ratio, attribute->width, attribute->height, attribute->pitch_in_pixel,
 	     attribute->option, category);
 
+	// Display buffer geometry as the title registers it (rare: once per buffer set).
+	std::fprintf(stderr,
+	             "video out: register buffers %d..%d (set %d): %ux%u pitch %u px, format 0x%" PRIx64
+	             ", tiling %u, aspect %u\n",
+	             buffer_index_start, buffer_index_start + buffer_num - 1, set_index, attribute->width,
+	             attribute->height, attribute->pitch_in_pixel, attribute->pixel_format, attribute->tiling_mode,
+	             attribute->aspect_ratio);
+
 	if (option != nullptr) {
 		return VIDEO_OUT_ERROR_INVALID_OPTION;
 	}
