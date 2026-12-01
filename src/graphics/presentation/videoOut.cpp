@@ -29,6 +29,8 @@
 #include "libs/libs.h"
 #include "loader/systemContent.h"
 
+#include <string_view>
+#include <cstdlib>
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -3407,9 +3409,27 @@ KYTY_SYSV_ABI int VideoOutGetOutputStatus(int handle, VideoOutOutputStatus* stat
 	Loader::SystemContentParamSfoGetInt("ATTRIBUTE", &attribute);
 	Loader::SystemContentParamSfoGetInt("ATTRIBUTE3", &attribute3);
 	ctx->mutex.Lock();
+	// KYTY_VIDEO_OUT_RESOLUTION=1080 (or 4k): what the primary output reports, whatever param.json
+	// says. A title told it drives a 1080p display usually renders less.
+	static const uint32_t forced_resolution = [] {
+		const char* v = std::getenv("KYTY_VIDEO_OUT_RESOLUTION");
+		if (v == nullptr) {
+			return 0u;
+		}
+		const std::string_view value(v);
+		if (value == "1080" || value == "1080p") {
+			return 1u;
+		}
+		if (value == "4k" || value == "4K" || value == "2160" || value == "2160p") {
+			return 2u;
+		}
+		return 0u;
+	}();
 	// Primary output reports 4K unless param.json Video-out Info enables resolution detection.
 	status->resolution =
-	    ((attribute3 & 4) != 0 && driver.width < 3840 && driver.height < 2160 ? 1u : 2u);
+	    forced_resolution != 0
+	        ? forced_resolution
+	        : ((attribute3 & 4) != 0 && driver.width < 3840 && driver.height < 2160 ? 1u : 2u);
 	status->dynamicRange = (attribute & 0x20000000) != 0 && driver.IsHdrSupported() ? 2u : 1u;
 	status->refreshRate =
 	    (ctx->output_mode == VIDEO_OUT_OUTPUT_MODE_119_88HZ || Config::GetVblankFrequency() >= 119
