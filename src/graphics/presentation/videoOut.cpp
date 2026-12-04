@@ -244,6 +244,7 @@ struct VideoOutConfig {
 	float                               gamma       = 1.0f;
 	uint64_t                            pre_vblanks = 0;
 	uint64_t                            flip_vblank = 0; // vblank_status.count at the last flip.
+	uint64_t                            fg_real_vblank = 0; // the same at the last GPU flip (FrameGenFlips)
 	double                              vrr_flip_time = 0; // VRR: monotonic seconds of the last flip shown
 	VideoOutFlipStatus                  flip_status;
 	uint64_t                            current_flip_id = 0; // the request that put flip_status.currentBuffer on screen
@@ -365,6 +366,10 @@ private:
 		uint32_t pixmap;
 		double   direct_sent;     // monotonic seconds when it was sent to the display
 		double   direct_deadline; // the watchdog's limit for its CompleteNotify
+		// Frame generation (FrameGenFlips): a CPU flip shown before the port's GPU flips not shown yet, which
+		// wait for it, and the port's flip_status.count when it was reserved.
+		bool     overtakes;
+		uint64_t shown_at_reserve;
 	};
 	void SignalDoneLocked();
 	// A change that may let Flip show a group: wakes a VrrWait.
@@ -379,6 +384,7 @@ private:
 	// Whether a pending request of the buffer holds it (IsSafeForRendering).
 	static bool HoldsBuffer(const Request& r, uint64_t before, uint64_t eop_mark);
 	// Whether a request of r's port older than r and outside r's group is still pending.
+	static bool IsRendering(const Request& r);
 	bool OlderPendingOnPort(const Request& r) const;
 	// Whether a request of r's port older than r has not reached the display yet: one for the Vulkan
 	// presenter (until Flip shows it), or a direct one not sent yet.
@@ -1411,6 +1417,22 @@ bool VideoOutDriver::Impl::OverlayFrameReady() {
 	return ready;
 }
 
+// KYTY_FG_RUNTIME (loader/frameGen.cpp): a frame generation runtime flips its generated frames between the
+// title's own.
+static bool FrameGenFlips() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_FG_RUNTIME");
+		return v != nullptr && v[0] != '\0';
+	}();
+	return on;
+}
+
+// A GPU flip reserved when its command buffer was written whose end of pipe has not run: its frame is still
+// being rendered.
+bool FlipQueue::IsRendering(const Request& r) {
+	return r.source == FlipRequestSource::GpuEop && r.state == RequestState::Reserved && r.eop_order == 0;
+}
+
 bool FlipQueue::Reserve(VideoOutConfig& cfg, int index, int flip_mode, int64_t flip_arg, FlipRequestSource source,
                         uint64_t& request_id, size_t capacity) {
 	Common::LockGuard lock(m_mutex);
@@ -1464,6 +1486,13 @@ bool FlipQueue::Reserve(VideoOutConfig& cfg, int index, int flip_mode, int64_t f
 		}
 	}
 
+	// Frame generation: its CPU flip of a generated frame goes before the port's GPU flips not shown yet (they
+	// are newer frames: the runtime flips only while the screen shows the frame it extrapolated from), and
+	// those wait for it. If a real frame is shown before it all the same, it is dropped (Flip).
+	if (source == FlipRequestSource::Cpu && FrameGenFlips()) {
+		r.overtakes        = true;
+		r.shown_at_reserve = cfg.flip_status.count;
+	}
 	pending.push_back(r);
 	request_id = r.id;
 	VrrChangedLocked();
@@ -1640,8 +1669,12 @@ void FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 		}
 		const auto prepare_t0 = std::chrono::steady_clock::now();
 		frame = &m_presenter.PrepareFrame(buffer, source_info, video_out_format, headset);
-		Graphics::NativeGpu::ShadowFlipStats(
-		    std::chrono::duration<double>(std::chrono::steady_clock::now() - prepare_t0).count());
+		const double prepare_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - prepare_t0).count();
+		Graphics::NativeGpu::ShadowFlipStats(prepare_s);
+		if (LogFlips()) {
+			std::fprintf(stderr, "flip [%.2f] %" PRIu64 ": frame recorded on the CPU in %.2f ms (buffer %d at 0x%llx)\n", FlipLogMs(), request_id,
+			             prepare_s * 1e3, index, static_cast<unsigned long long>(source_info.data.address));
+		}
 		if (headset) {
 			g_headset_mirror = true;
 		}
@@ -1850,7 +1883,10 @@ bool FlipQueue::TakeEopFlip(uint32_t ctx, uint64_t& request_id) {
 }
 
 bool FlipQueue::OlderPendingOnPort(const Request& r) const {
-	auto older = [&r](const Request& o) { return o.cfg == r.cfg && o.id < r.id && o.group != r.group; };
+	auto older = [&r](const Request& o) {
+		return o.cfg == r.cfg && o.group != r.group &&
+		       ((o.id < r.id && !(r.overtakes && o.source == FlipRequestSource::GpuEop)) || (o.overtakes && r.source == FlipRequestSource::GpuEop));
+	};
 	return std::any_of(m_requests.begin(), m_requests.end(), older) ||
 	       std::any_of(m_cpu_requests.begin(), m_cpu_requests.end(), older);
 }
@@ -1929,12 +1965,16 @@ bool FlipQueue::Flip(bool vrr, double now) {
 	}
 	std::array<Request, VideoOutDriver::Impl::VIDEO_OUT_BUSES.size()> requests {};
 	size_t count = 0;
+	size_t gpu_queued = 0; // the group owner's port's GPU flips (FrameGenFlips)
 	for (auto& request: m_requests) {
 		if (request.group == group) {
 			EXIT_IF(count == requests.size());
 			request.state = RequestState::Presenting;
 			requests[count++] = request;
 		}
+	}
+	for (const auto& request: m_requests) {
+		gpu_queued += request.cfg == requests[0].cfg && request.source == FlipRequestSource::GpuEop;
 	}
 	m_mutex.Unlock();
 
@@ -1948,12 +1988,23 @@ bool FlipQueue::Flip(bool vrr, double now) {
 	std::array<Graphics::Presenter::Layer, VideoOutDriver::Impl::VIDEO_OUT_BUSES.size()> layers {};
 	size_t                      layer_count = 0;
 	Graphics::Presenter::Frame* hidden      = nullptr; // The main port behind the headset image.
+	Graphics::Presenter::Frame* stale       = nullptr; // A generated frame shown too late (FrameGenFlips).
 	for (size_t i = 0; i < count; i++) {
 		auto&             r = requests[i];
 		Common::LockGuard lock(r.cfg->mutex);
 		due &= r.cfg->generation == r.generation;
 		if (r.id == group) {
 			due &= vrr ? IsFlipDueLocked(*r.cfg, now, timing) : IsFlipDueLocked(*r.cfg);
+			// Frame generation runs the output at every vblank: the title's own frames keep two apart (its
+			// 30 FPS), so the vblank between them is free for the generated one; a backlog of them shows at
+			// once, or the queue would never drain.
+			if (!vrr && FrameGenFlips() && r.source == FlipRequestSource::GpuEop && gpu_queued < 2) {
+				due &= r.cfg->vblank_status.count - r.cfg->fg_real_vblank >= 2;
+			}
+		}
+		if (r.overtakes && r.cfg->flip_status.count != r.shown_at_reserve) {
+			stale = r.frame; // a real frame went first: the generated one would show out of order
+			continue;
 		}
 		if (r.cfg->bus == VIDEO_OUT_BUS_TYPE_MAIN &&
 		    g_headset_mirror.load(std::memory_order_relaxed)) {
@@ -1967,6 +2018,12 @@ bool FlipQueue::Flip(bool vrr, double now) {
 	if (due) {
 		if (hidden != nullptr) {
 			m_presenter.Discard(*hidden);
+		}
+		if (stale != nullptr) {
+			m_presenter.Discard(*stale);
+			if (LogFlips()) {
+				std::fprintf(stderr, "flip [%.2f] %" PRIu64 ": generated frame dropped, a newer frame is on screen\n", FlipLogMs(), group);
+			}
 		}
 		if (layer_count != 0) {
 			m_presenter.Present(std::span(layers.data(), layer_count));
@@ -1992,6 +2049,9 @@ bool FlipQueue::Flip(bool vrr, double now) {
 		auto&     r        = *it;
 		const int previous = r.cfg->flip_status.currentBuffer;
 		r.cfg->flip_vblank = r.cfg->vblank_status.count;
+		if (r.source == FlipRequestSource::GpuEop) {
+			r.cfg->fg_real_vblank = r.cfg->vblank_status.count;
+		}
 		if (vrr) {
 			r.cfg->vrr_flip_time = now;
 		}
@@ -2047,7 +2107,9 @@ bool FlipQueue::Flip(bool vrr, double now) {
 
 bool FlipQueue::OlderUnsentOnPort(const Request& r) const {
 	auto older = [&r](const Request& o) {
-		return o.cfg == r.cfg && o.id < r.id && (!o.direct || o.state == RequestState::Ready);
+		return o.cfg == r.cfg &&
+		       ((o.id < r.id && !(r.overtakes && o.source == FlipRequestSource::GpuEop)) || (o.overtakes && r.source == FlipRequestSource::GpuEop)) &&
+		       (!o.direct || o.state == RequestState::Ready);
 	};
 	return std::any_of(m_requests.begin(), m_requests.end(), older) ||
 	       std::any_of(m_cpu_requests.begin(), m_cpu_requests.end(), older);
@@ -2490,6 +2552,14 @@ void FlipQueue::GetFlipStatus(VideoOutConfig& cfg, VideoOutFlipStatus& out) {
 	Common::LockGuard lock(cfg.mutex);
 
 	out = cfg.flip_status;
+	// Frame generation: how many of the pending flips are the title's GPU flips, which a generated frame's flip
+	// goes before (Reserve), in a field the PS5 leaves 0, so the runtime waits only for its own.
+	if (FrameGenFlips()) {
+		Common::LockGuard queue_lock(m_mutex);
+		out.reserved2 = static_cast<uint32_t>(std::count_if(m_requests.begin(), m_requests.end(), [&cfg](const auto& r) {
+			return r.cfg == &cfg && r.source == FlipRequestSource::GpuEop;
+		}));
+	}
 }
 
 KYTY_SYSV_ABI int VideoOutSetFlipMaster(int slave_handle, int master_handle) {

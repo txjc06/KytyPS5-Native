@@ -82,12 +82,29 @@ public:
 		uint64_t seq       = 0;     // async mode: the submission to wait for
 	};
 
+	// The context's scheduling priority on the gfx ring, which Kyty's Vulkan presenter shares: the kernel
+	// runs a ring's jobs in submission order within a priority, so a CPU flip's copy (the presenter's) waits
+	// behind every job of the frame being rendered. KYTY_NATIVE_GPU_CTX_PRIORITY=low puts the title's
+	// below it, so the copy runs at the next job boundary; the default with KYTY_FG_RUNTIME, whose flips of
+	// generated frames are CPU flips in the middle of a frame. Lowering needs no privilege.
+	static int32_t ContextPriority() {
+		static const int32_t priority = [] {
+			const char* v  = std::getenv("KYTY_NATIVE_GPU_CTX_PRIORITY");
+			const char* fg = std::getenv("KYTY_FG_RUNTIME");
+			const bool  low =
+			    v != nullptr ? std::strcmp(v, "low") == 0 : (fg != nullptr && fg[0] != '\0');
+			return low ? AMDGPU_CTX_PRIORITY_LOW : AMDGPU_CTX_PRIORITY_UNSET;
+		}();
+		return priority;
+	}
+
 	// Allocates a context and the IB buffer on `drm_fd`. Returns nullptr on failure. With `gem` and
 	// KYTY_NATIVE_GPU_KFD_QUEUES=1 the IB buffer is a KFD buffer, so KFD queues can run IBs from it too.
 	static NativeSubmitter* Create(int drm_fd, GemBacking* gem = nullptr) {
 		union drm_amdgpu_ctx ctx;
 		std::memset(&ctx, 0, sizeof(ctx));
-		ctx.in.op = AMDGPU_CTX_OP_ALLOC_CTX;
+		ctx.in.op       = AMDGPU_CTX_OP_ALLOC_CTX;
+		ctx.in.priority = ContextPriority();
 		if (Ioctl(drm_fd, DRM_IOCTL_AMDGPU_CTX, &ctx) != 0) {
 			std::fprintf(stderr, "NativeSubmitter: context alloc failed: %s\n", std::strerror(errno));
 			return nullptr;
@@ -245,7 +262,9 @@ public:
 		cs.in.ctx_id     = m_ctx;
 		cs.in.num_chunks = 2;
 		cs.in.chunks     = reinterpret_cast<uintptr_t>(chunk_ptrs.data());
-		int r = 0;
+		int             r = 0;
+		struct timespec t0;
+		clock_gettime(CLOCK_MONOTONIC, &t0);
 		for (int attempt = 0; attempt <= kCsRetries; attempt++) {
 			r = Ioctl(m_drm_fd, DRM_IOCTL_AMDGPU_CS, &cs);
 			if (r != -EFAULT) {
@@ -257,6 +276,9 @@ public:
 		if (r != 0) {
 			return false;
 		}
+		struct timespec t1;
+		clock_gettime(CLOCK_MONOTONIC, &t1);
+		m_copy_cs_ms = static_cast<double>(t1.tv_sec - t0.tv_sec) * 1e3 + static_cast<double>(t1.tv_nsec - t0.tv_nsec) * 1e-6;
 		union drm_amdgpu_wait_cs w;
 		std::memset(&w, 0, sizeof(w));
 		struct timespec ts;
@@ -267,8 +289,15 @@ public:
 		w.in.ip_type = AMDGPU_HW_IP_COMPUTE;
 		w.in.ring    = 0;
 		w.in.ctx_id  = m_ctx;
-		return Ioctl(m_drm_fd, DRM_IOCTL_AMDGPU_WAIT_CS, &w) == 0 && w.out.status == 0;
+		const bool done = Ioctl(m_drm_fd, DRM_IOCTL_AMDGPU_WAIT_CS, &w) == 0 && w.out.status == 0;
+		struct timespec t2;
+		clock_gettime(CLOCK_MONOTONIC, &t2);
+		m_copy_wait_ms = static_cast<double>(t2.tv_sec - t1.tv_sec) * 1e3 + static_cast<double>(t2.tv_nsec - t1.tv_nsec) * 1e-6;
+		return done;
 	}
+	// RunDisplayCopy's last CS ioctl and fence wait, in milliseconds (KYTY_LOG_FLIPS diagnostics).
+	double m_copy_cs_ms   = 0.0;
+	double m_copy_wait_ms = 0.0;
 	[[nodiscard]] uint64_t CpShadowVa() const { return m_shadow_va != 0 ? m_shadow_va : m_ib_va + kCpShadowOffset; }
 	[[nodiscard]] volatile uint32_t* CpShadowCpu() const {
 		return reinterpret_cast<volatile uint32_t*>(m_shadow_cpu != nullptr ? static_cast<uint8_t*>(m_shadow_cpu)

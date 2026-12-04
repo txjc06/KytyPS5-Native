@@ -2545,7 +2545,12 @@ public:
 		while ((ib.size() & 7u) != 0) {
 			ib.push_back(0xffff1000u);
 		}
-		const bool ok = m_submitter->RunDisplayCopy(ib, m_gem->CreatedHandles(), 1.0);
+		const auto handles = m_gem->CreatedHandles();
+		const bool ok      = m_submitter->RunDisplayCopy(ib, handles, 1.0);
+		if (const char* lf = std::getenv("KYTY_LOG_FLIPS"); lf != nullptr && lf[0] == '1') {
+			std::fprintf(stderr, "native shadow: display copy job of 0x%llx: CS %.2f ms, wait %.2f ms, %zu buffers listed\n",
+			             static_cast<unsigned long long>(s.address), m_submitter->m_copy_cs_ms, m_submitter->m_copy_wait_ms, handles.size());
+		}
 		if (ok && !slot.said.exchange(true, std::memory_order_relaxed)) {
 			std::fprintf(stderr, "native shadow: video-out buffer 0x%llx is copied by a job of its own at each flip (the title flips from the CPU)\n",
 			             static_cast<unsigned long long>(s.address));
