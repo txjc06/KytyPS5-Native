@@ -258,6 +258,7 @@ struct AcmSpectra {
 	uint32_t              block_size = 0, block_count = 0, stride = 0;
 	uint64_t              validated_job = 0;
 	uint32_t              validated_len = 0;
+	uint64_t              last_job      = 0;
 	std::vector<float>    re, im;
 	std::vector<uint64_t> tag;   // filters: what the block held when its spectrum was made
 	std::vector<uint8_t>  state; // 0 not made, 1 made, 2 made and all zero
@@ -280,6 +281,23 @@ static std::mutex                                g_acm_conv_mutex;
 static std::unordered_map<uintptr_t, AcmSpectra> g_acm_histories, g_acm_filters;
 static uint64_t g_acm_conv_jobs = 0, g_acm_conv_ns = 0, g_acm_conv_max_ns = 0, g_acm_conv_blocks = 0, g_acm_conv_loud = 0;
 static int64_t  g_acm_conv_report_ms = 0;
+
+// Cap cached FFT spectra so streamed reverb IRs/histories over multi-hour runs cannot leak host RAM.
+static void acm_evict_old_spectra(std::unordered_map<uintptr_t, AcmSpectra>& cache, size_t max_entries = 256) {
+	if (cache.size() <= max_entries) {
+		return;
+	}
+	std::vector<std::pair<uint64_t, uintptr_t>> entries;
+	entries.reserve(cache.size());
+	for (const auto& [addr, spec]: cache) {
+		entries.emplace_back(spec.last_job, addr);
+	}
+	const size_t evict_count = entries.size() / 2;
+	std::nth_element(entries.begin(), entries.begin() + static_cast<std::ptrdiff_t>(evict_count), entries.end());
+	for (size_t i = 0; i < evict_count; ++i) {
+		cache.erase(entries[i].second);
+	}
+}
 
 // A filter block's fingerprint: 24 of its words (12 u64 pairs) + tail, hashed across 4 parallel
 // lanes to hide IMUL latency. Enough to see a block the title filled later.
@@ -453,6 +471,7 @@ static void acm_conv_run(const AcmConvJob& job) {
 
 		AcmSpectra& past = g_acm_histories[reinterpret_cast<uintptr_t>(ring)];
 		past.Shape(b, blocks);
+		past.last_job = job_seq;
 		// The newest block's spectrum, over [the block before it | it]. Older ones were made when they were the newest;
 		// one this table never saw (the table is younger than the ring) is made from the ring now.
 		acm_block_spectrum(&past, current % blocks, available > 1 ? slot(1) : nullptr, slot(0), *plan, &work_re, &work_im);
@@ -483,6 +502,7 @@ static void acm_conv_run(const AcmConvJob& job) {
 				const auto*  tap_base    = static_cast<const unsigned char*>(taps->samples);
 				AcmSpectra&  response    = g_acm_filters[reinterpret_cast<uintptr_t>(tap_base)];
 				response.Shape(b, filter->block_count);
+				response.last_job = job_seq;
 				const bool   filter_checked = response.validated_job == job_seq && response.validated_len >= length;
 				const size_t past_stride    = past.stride;
 				const size_t resp_stride    = response.stride;
@@ -605,6 +625,8 @@ static void acm_conv_run(const AcmConvJob& job) {
 			}
 		}
 	}
+	acm_evict_old_spectra(g_acm_histories);
+	acm_evict_old_spectra(g_acm_filters);
 
 	// KYTY_ACM_STATS=1: the jobs, their cost and how many carried sound, every 10 s.
 	static const bool stats = [] {
@@ -732,6 +754,9 @@ static AcmBatchId acm_batch_start() {
 		std::lock_guard lock(acm_work().mutex);
 		id      = g_acm_next_batch.fetch_add(1, std::memory_order_relaxed);
 		work.id = id;
+		if (acm_work().started.size() > 4096) {
+			acm_work().started.clear();
+		}
 		acm_work().started[id] = work.started;
 		acm_work().work.push_back(std::move(work));
 	}
