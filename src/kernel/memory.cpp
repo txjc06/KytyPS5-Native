@@ -2574,12 +2574,12 @@ static void MaybeDemoteUnusedAutomaticBlocks(bool urgent = false) {
 	uint64_t       cooldown_ms = default_cooldown_ms;
 	size_t         keep_spare  = default_keep_spare;
 	size_t         max_demote  = 4;
-	if (urgent || avail_bytes < (uint64_t {1024} << 20u)) {
-		cooldown_ms = std::min<uint64_t>(cooldown_ms, 1000);
+	if (urgent || avail_bytes < (uint64_t {2048} << 20u)) {
+		cooldown_ms = std::min<uint64_t>(cooldown_ms, 500);
 		keep_spare  = 0;
 		max_demote  = 16;
-	} else if (avail_bytes < (uint64_t {2048} << 20u)) {
-		cooldown_ms = std::min<uint64_t>(cooldown_ms, 2000);
+	} else if (avail_bytes < (uint64_t {3072} << 20u)) {
+		cooldown_ms = std::min<uint64_t>(cooldown_ms, 1500);
 		keep_spare  = std::min<size_t>(keep_spare, 1);
 		max_demote  = 8;
 	}
@@ -3246,7 +3246,7 @@ int MapAutomaticMemory(uint64_t vaddr, size_t size, int type, int prot) {
 				}
 			}
 			if (needs_promote) {
-				MaybeDemoteUnusedAutomaticBlocks(ReadHostMemAvailableBytesCached() < (uint64_t {1024} << 20u));
+				MaybeDemoteUnusedAutomaticBlocks(ReadHostMemAvailableBytesCached() < (uint64_t {2048} << 20u));
 			}
 			PromoteDirectMemory(gem, offset, length);
 		}

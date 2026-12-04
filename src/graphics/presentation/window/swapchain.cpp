@@ -109,9 +109,9 @@ public:
 			chosen = pick_oldest(false);
 		}
 		// If every free frame's presentation is still in flight on the GPU, allocate another frame
-		// (up to a small cap of 6) instead of blocking GuestGpu for 16-50 ms on m_scheduler.Wait.
+		// (up to a small cap of 5) instead of blocking GuestGpu for 16-50 ms on m_scheduler.Wait.
 		if (chosen != m_free.end() && !m_scheduler.IsFree((*chosen)->present_tick) &&
-		    m_frames.size() < 6) {
+		    m_frames.size() < 5) {
 			chosen = m_free.end();
 		}
 		if (chosen == m_free.end()) {

@@ -1518,6 +1518,7 @@ struct FgPacingStats {
 	std::atomic<uint64_t> prep_over5 {0};
 	std::atomic<uint64_t> prep_max_us {0};
 	std::atomic<uint64_t> last_eop_us {0};
+	std::atomic<uint64_t> last_majflt {0};
 	uint64_t              last_shown_vblank {0};
 	uint64_t              last_real_vblank {0};
 };
@@ -1527,6 +1528,36 @@ static void AtomicMax(std::atomic<uint64_t>& dst, uint64_t v) {
 	uint64_t cur = dst.load(std::memory_order_relaxed);
 	while (v > cur && !dst.compare_exchange_weak(cur, v, std::memory_order_relaxed)) {
 	}
+}
+
+static void ReadHostMemAndMajflt(uint64_t& avail_mb_out, uint64_t& majflt_out) {
+	avail_mb_out = 0;
+	majflt_out   = 0;
+#if defined(__linux__)
+	if (FILE* f = std::fopen("/proc/meminfo", "re"); f != nullptr) {
+		char               line[128];
+		unsigned long long kb = 0;
+		while (std::fgets(line, sizeof(line), f) != nullptr) {
+			if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
+				avail_mb_out = static_cast<uint64_t>(kb >> 10u);
+				break;
+			}
+		}
+		std::fclose(f);
+	}
+	if (FILE* f = std::fopen("/proc/self/stat", "re"); f != nullptr) {
+		char buf[512];
+		if (std::fgets(buf, sizeof(buf), f) != nullptr) {
+			if (const char* rp = std::strrchr(buf, ')'); rp != nullptr) {
+				unsigned long long maj = 0;
+				if (std::sscanf(rp + 1, " %*c %*d %*d %*d %*d %*d %*u %*llu %*llu %llu", &maj) == 1) {
+					majflt_out = static_cast<uint64_t>(maj);
+				}
+			}
+		}
+		std::fclose(f);
+	}
+#endif
 }
 
 void LogFgSummary(const char* tag) {
@@ -1543,12 +1574,18 @@ void LogFgSummary(const char* tag) {
 	const uint64_t prep_max = g_fg_stats.prep_max_us.exchange(0, std::memory_order_relaxed);
 	const double   eop_avg  = eop_n != 0 ? (static_cast<double>(eop_sum) / static_cast<double>(eop_n)) * 1e-3 : 0.0;
 	const double   prep_avg = prep_n != 0 ? (static_cast<double>(prep_sum) / static_cast<double>(prep_n)) * 1e-3 : 0.0;
+	uint64_t       avail_mb = 0;
+	uint64_t       majflt   = 0;
+	ReadHostMemAndMajflt(avail_mb, majflt);
+	const uint64_t prev_maj = g_fg_stats.last_majflt.exchange(majflt, std::memory_order_relaxed);
+	const uint64_t d_maj    = (prev_maj != 0 && majflt >= prev_maj) ? (majflt - prev_maj) : majflt;
 	std::fprintf(
 	    stderr,
 	    "frame gen %s: shown real=%" PRIu64 " gen=%" PRIu64 " (all_gaps 1v=%" PRIu64 " 2v=%" PRIu64 " 3v+=%" PRIu64
 	    "; real_gaps 1v=%" PRIu64 " 2v=%" PRIu64 " 3v+=%" PRIu64 ") inline(sched=%" PRIu64 " eop=%" PRIu64 " miss=%" PRIu64
 	    " skip_seq=%" PRIu64 " cut=%" PRIu64 ") flips(host=%" PRIu64 "/%" PRIu64 " cpu=%" PRIu64 " refused=%" PRIu64 " dropped=%" PRIu64
-	    ") eop_ms(avg=%.2f max=%.2f >34=%" PRIu64 ") prep_ms(avg=%.2f max=%.2f >5=%" PRIu64 ")\n",
+	    ") eop_ms(avg=%.2f max=%.2f >34=%" PRIu64 ") prep_ms(avg=%.2f max=%.2f >5=%" PRIu64 ") mem(avail=%" PRIu64
+	    "M majflt=+%" PRIu64 ")\n",
 	    tag, g_fg_stats.shown_real.load(std::memory_order_relaxed), g_fg_stats.shown_gen.load(std::memory_order_relaxed),
 	    g_fg_stats.all_gap1.load(std::memory_order_relaxed), g_fg_stats.all_gap2.load(std::memory_order_relaxed),
 	    g_fg_stats.all_gap3p.load(std::memory_order_relaxed), g_fg_stats.real_gap1.load(std::memory_order_relaxed),
@@ -1558,7 +1595,8 @@ void LogFgSummary(const char* tag) {
 	    g_fg_stats.inline_cut.load(std::memory_order_relaxed), g_fg_stats.host_fg_ok.load(std::memory_order_relaxed),
 	    g_fg_stats.host_fg_fail.load(std::memory_order_relaxed), g_fg_stats.cpu_reserved.load(std::memory_order_relaxed),
 	    g_fg_stats.cpu_refused.load(std::memory_order_relaxed), g_fg_stats.cpu_dropped.load(std::memory_order_relaxed),
-	    eop_avg, static_cast<double>(eop_max) * 1e-3, eop_o34, prep_avg, static_cast<double>(prep_max) * 1e-3, prep_o5);
+	    eop_avg, static_cast<double>(eop_max) * 1e-3, eop_o34, prep_avg, static_cast<double>(prep_max) * 1e-3, prep_o5,
+	    avail_mb, d_maj);
 }
 
 bool InlineFgActive() {
@@ -1773,19 +1811,19 @@ void TryScheduleInlineFg(VideoOutConfig& port, int index, uint32_t ctx) {
 	dt[35] = width - 1u;
 	// +0x90: max_y, hud_tl_x, hud_tl_y, hud_tr_x
 	dt[36] = height - 1u;
-	dt[37] = (width * 1040u) / 3840u;
-	dt[38] = (height * 240u) / 2160u;
-	dt[39] = (width * 2760u) / 3840u;
+	dt[37] = (width * 1120u) / 3840u;
+	dt[38] = (height * 560u) / 2160u;
+	dt[39] = (width * 2720u) / 3840u;
 	// +0xa0: IEEE-754 bits of 1/out_w, 1/out_h, 0.5*out_w, 0.5*out_h
 	dt[40] = std::bit_cast<uint32_t>(1.0f / static_cast<float>(width));
 	dt[41] = std::bit_cast<uint32_t>(1.0f / static_cast<float>(height));
 	dt[42] = std::bit_cast<uint32_t>(0.5f * static_cast<float>(width));
 	dt[43] = std::bit_cast<uint32_t>(0.5f * static_cast<float>(height));
 	// +0xb0: hud_tr_y, hud_mm_x, hud_mm_y, hud_br_x
-	dt[44] = (height * 280u) / 2160u;
-	dt[45] = (width * 880u) / 3840u;
-	dt[46] = (height * 1520u) / 2160u;
-	dt[47] = (width * 2920u) / 3840u;
+	dt[44] = (height * 520u) / 2160u;
+	dt[45] = (width * 960u) / 3840u;
+	dt[46] = (height * 1160u) / 2160u;
+	dt[47] = (width * 2840u) / 3840u;
 	// +0xc0: depth T# + +0xe0..+0x10c: static camera reprojection S (4x3)
 	uint32_t dep_ok = 0u;
 	if (vel_ok != 0u && h.dep_td[0] != 0u && width == h.out_w && height == h.out_h) {
@@ -1818,9 +1856,9 @@ void TryScheduleInlineFg(VideoOutConfig& port, int index, uint32_t ctx) {
 	dt[69] = 0x00000000u;
 	dt[70] = 0x00500000u;
 	dt[71] = 0x00000000u;
-	// +0x120: hud_br_y, hud_bc_x0, hud_bc_x1, hud_bc_y (full 1-3 line subtitle & bottom-center HUD zone,
-	// seamlessly overlapping hud_mm_x=880 and hud_br_x=2920 so wide or multi-line subtitles never warp)
-	dt[72] = (height * 1520u) / 2160u;
+	// +0x120: hud_br_y, hud_bc_x0, hud_bc_x1, hud_bc_y (side popups + full 1-3 line subtitle zone,
+	// seamlessly overlapping hud_mm_x=960 and hud_br_x=2840 so wide/multi-line subtitles never warp)
+	dt[72] = (height * 1100u) / 2160u;
 	dt[73] = (width * 840u) / 3840u;
 	dt[74] = (width * 3000u) / 3840u;
 	dt[75] = (height * 1760u) / 2160u;
@@ -2360,7 +2398,7 @@ bool FlipQueue::TakeEopFlip(uint32_t ctx, uint64_t& request_id, InlineFgFlip* fg
 				const uint64_t prev_us = g_fg_stats.last_eop_us.exchange(now_us, std::memory_order_relaxed);
 				if (prev_us != 0 && now_us > prev_us) {
 					const uint64_t dt_us = now_us - prev_us;
-					if (dt_us < 200000u) {
+					if (dt_us < 10000000u) {
 						g_fg_stats.eop_sum_us.fetch_add(dt_us, std::memory_order_relaxed);
 						g_fg_stats.eop_cnt.fetch_add(1, std::memory_order_relaxed);
 						if (dt_us > 34000u) {

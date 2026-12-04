@@ -133,6 +133,8 @@ constexpr uint32_t kCbColor0FmaskExt = 0x3A0;
 constexpr uint32_t kCbColor0DccExt   = 0x3A8;
 constexpr uint32_t kCbColor0Attrib2  = 0x3B0;
 constexpr uint32_t kCbTargetMask     = 0x08E;
+constexpr uint32_t kCbBlend0Control  = 0x1E0;
+constexpr uint32_t kDbDepthControl   = 0x200;
 constexpr uint32_t kDbDepthView      = 0x002;
 constexpr uint32_t kDbRenderOverride = 0x003;
 constexpr uint32_t kPaScShaderControl = 0x310;
@@ -143,6 +145,54 @@ constexpr uint32_t kDbDepthSizeXy    = 0x007;
 constexpr uint32_t kDbZReadBase      = 0x012; // Z read, stencil read, Z write, stencil write
 constexpr uint32_t kDbZReadBaseHi    = 0x01A; // their bits 47:40, then the HTILE base's
 constexpr uint32_t kDbHtileBaseHi    = 0x01E;
+
+// One-shot FG UI pass discovery probe: records draws/dispatches across 1 single frame
+// (default: FG frame #300; override with KYTY_FG_UI_PROBE_FRAME=N, 0 disables) and prints
+// a coalesced pass summary right before inline FG executes.
+struct FgUiProbeOp {
+	uint32_t dcb_seq  = 0;
+	uint32_t op       = 0;
+	uint32_t count    = 0;
+	uint32_t cb0_w    = 0;
+	uint32_t cb0_h    = 0;
+	uint32_t cb0_info = 0;
+	uint32_t cb_mask  = 0;
+	uint32_t blend0   = 0;
+	uint32_t db_ctrl  = 0;
+	uint64_t cb0_va   = 0;
+	uint64_t shader   = 0;
+	uint32_t ud[4]    = {};
+	bool     dispatch = false;
+};
+
+struct FgUiProbeState {
+	std::atomic<uint32_t>    fg_frames {0};
+	std::atomic<uint32_t>    dcb_seq {0};
+	std::atomic<uint8_t>     done {0};
+	std::mutex               mutex;
+	std::vector<FgUiProbeOp> ops;
+
+	static uint32_t TargetFrame() {
+		static const uint32_t target = [] {
+			const char* v = std::getenv("KYTY_FG_UI_PROBE_FRAME");
+			if (v != nullptr && v[0] != '\0') {
+				return static_cast<uint32_t>(std::strtoul(v, nullptr, 0));
+			}
+			return 300u;
+		}();
+		return target;
+	}
+
+	bool Armed() const {
+		const uint32_t target = TargetFrame();
+		if (target == 0u || done.load(std::memory_order_relaxed) != 0u) {
+			return false;
+		}
+		return fg_frames.load(std::memory_order_relaxed) + 1u == target;
+	}
+};
+
+FgUiProbeState g_fg_ui_probe;
 
 constexpr bool IsRenderTargetRegister(uint32_t off) {
 	return (off >= kCbColor0Base && off < kCbColor0Base + 8 * kCbColorStride) ||
@@ -4322,10 +4372,43 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 	};
 
 	// True when the bound pixel shader is one SetSkippedPixelShaders named; the draw is then left out.
+	const bool     ui_probe_armed = !m_compute_ring && m_display_fg_pass != nullptr && g_fg_ui_probe.Armed();
+	const uint32_t ui_probe_dcb =
+	    ui_probe_armed ? (g_fg_ui_probe.dcb_seq.fetch_add(1, std::memory_order_relaxed) + 1u) : 0u;
 	uint32_t log_instances = 1;
 	uint64_t log_set_base  = 0;
 	uint32_t log_draws     = 0;
 	auto     log_draw      = [&](uint32_t op, uint32_t count, uint64_t indirect, bool dispatch) {
+		if (ui_probe_armed) {
+			FgUiProbeOp p {};
+			p.dcb_seq  = ui_probe_dcb;
+			p.op       = op;
+			p.count    = count;
+			p.dispatch = dispatch;
+			if (dispatch) {
+				p.shader = (static_cast<uint64_t>(reg(sh, 0x20Cu)) << 8u) |
+				           (static_cast<uint64_t>(reg(sh, 0x20Du) & 0xffu) << 40u);
+				for (uint32_t i = 0; i < 4; i++) {
+					p.ud[i] = reg(sh, 0x240u + i);
+				}
+			} else {
+				const uint32_t attrib2 = reg(cx, kCbColor0Attrib2);
+				p.cb0_va               = (static_cast<uint64_t>(reg(cx, kCbColor0Base)) << 8u) |
+				           (static_cast<uint64_t>(reg(cx, kCbColor0BaseExt) & 0xffu) << 40u);
+				p.cb0_w    = ((attrib2 >> 14u) & 0x3fffu) + 1u;
+				p.cb0_h    = (attrib2 & 0x3fffu) + 1u;
+				p.cb0_info = reg(cx, kCbColor0Info);
+				p.cb_mask  = reg(cx, kCbTargetMask);
+				p.blend0   = reg(cx, kCbBlend0Control);
+				p.db_ctrl  = reg(cx, kDbDepthControl);
+				p.shader   = (static_cast<uint64_t>(reg(sh, 0x008u)) << 8u) |
+				           (static_cast<uint64_t>(reg(sh, 0x009u) & 0xffu) << 40u);
+			}
+			std::lock_guard<std::mutex> lock(g_fg_ui_probe.mutex);
+			if (g_fg_ui_probe.ops.size() < 8192u) {
+				g_fg_ui_probe.ops.push_back(p);
+			}
+		}
 		if (!m_draw_log) {
 			return;
 		}
@@ -5573,6 +5656,120 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 			NoteOnce(45, "video-out buffer copied to its plain buffer before a flip");
 		}
 		if (run_fg) {
+			const uint32_t probe_target = FgUiProbeState::TargetFrame();
+			if (probe_target != 0u && g_fg_ui_probe.done.load(std::memory_order_relaxed) == 0u) {
+				const uint32_t fg_n = g_fg_ui_probe.fg_frames.fetch_add(1, std::memory_order_relaxed) + 1u;
+				if (fg_n == probe_target && g_fg_ui_probe.done.exchange(1, std::memory_order_acq_rel) == 0u) {
+					std::vector<FgUiProbeOp> ops;
+					{
+						std::lock_guard<std::mutex> lock(g_fg_ui_probe.mutex);
+						ops.swap(g_fg_ui_probe.ops);
+					}
+					std::fprintf(
+					    stderr,
+					    "fg ui probe: frame=%u ops=%zu curr=0x%llx prev=0x%llx out=0x%llx %ux%u vel=0x%llx depth=0x%llx\n",
+					    fg_n, ops.size(), static_cast<unsigned long long>(fg.curr_va),
+					    static_cast<unsigned long long>(fg.prev_va), static_cast<unsigned long long>(fg.out_va),
+					    fg.width, fg.height, static_cast<unsigned long long>(fg.vel_va),
+					    static_cast<unsigned long long>(fg.depth_va));
+					struct RtAgg {
+						uint64_t va = 0;
+						uint32_t w = 0, h = 0, info = 0;
+						uint32_t draws = 0, blend_draws = 0, z_draws = 0;
+						uint32_t first_idx = 0, last_idx = 0;
+					};
+					std::map<uint64_t, RtAgg> rts;
+					for (uint32_t i = 0; i < ops.size(); i++) {
+						const auto& p = ops[i];
+						if (p.dispatch || p.cb0_va == 0 || ((p.cb0_info >> 2u) & 0x1fu) == 0) {
+							continue;
+						}
+						auto& a = rts[p.cb0_va];
+						if (a.draws == 0) {
+							a.va        = p.cb0_va;
+							a.w         = p.cb0_w;
+							a.h         = p.cb0_h;
+							a.info      = p.cb0_info;
+							a.first_idx = i;
+						}
+						a.draws++;
+						a.last_idx = i;
+						if ((p.blend0 & (1u << 30u)) != 0u) {
+							a.blend_draws++;
+						}
+						if ((p.db_ctrl & 6u) != 0u) {
+							a.z_draws++;
+						}
+					}
+					std::vector<RtAgg> rt_list;
+					for (const auto& [va, a]: rts) {
+						if (a.w >= 1280u || va == fg.curr_va || va == fg.prev_va) {
+							rt_list.push_back(a);
+						}
+					}
+					std::sort(rt_list.begin(), rt_list.end(),
+					          [](const RtAgg& a, const RtAgg& b) { return a.last_idx < b.last_idx; });
+					for (const auto& a: rt_list) {
+						const char* tag = a.va == fg.curr_va ? " <-- CURR_SWAP"
+						                  : (a.va == fg.prev_va ? " <-- PREV_SWAP" : "");
+						std::fprintf(stderr,
+						             "fg ui probe:   RT 0x%llx %ux%u info=0x%08x draws=%u [%u..%u] blend=%u z=%u%s\n",
+						             static_cast<unsigned long long>(a.va), a.w, a.h, a.info, a.draws,
+						             a.first_idx, a.last_idx, a.blend_draws, a.z_draws, tag);
+					}
+					struct Run {
+						uint32_t    first = 0, last = 0, cnt = 0;
+						FgUiProbeOp sample {};
+					};
+					std::vector<Run> runs;
+					const uint32_t   tail_start =
+					    ops.size() > 600u ? static_cast<uint32_t>(ops.size() - 600u) : 0u;
+					for (uint32_t i = tail_start; i < ops.size(); i++) {
+						const auto& p    = ops[i];
+						const bool  same = !runs.empty() && runs.back().sample.dispatch == p.dispatch &&
+						                  runs.back().sample.dcb_seq == p.dcb_seq &&
+						                  (p.dispatch
+						                       ? (runs.back().sample.shader == p.shader)
+						                       : (runs.back().sample.cb0_va == p.cb0_va &&
+						                          runs.back().sample.cb0_w == p.cb0_w &&
+						                          runs.back().sample.cb0_h == p.cb0_h &&
+						                          runs.back().sample.cb0_info == p.cb0_info &&
+						                          ((runs.back().sample.blend0 >> 30u) & 1u) == ((p.blend0 >> 30u) & 1u) &&
+						                          ((runs.back().sample.db_ctrl >> 1u) & 3u) == ((p.db_ctrl >> 1u) & 3u)));
+						if (same) {
+							runs.back().last = i;
+							runs.back().cnt++;
+						} else {
+							runs.push_back({i, i, 1u, p});
+						}
+					}
+					const size_t   show_from = runs.size() > 80u ? runs.size() - 80u : 0u;
+					const uint32_t curr_lo8  = static_cast<uint32_t>(fg.curr_va >> 8u);
+					for (size_t ri = show_from; ri < runs.size(); ri++) {
+						const auto& run = runs[ri];
+						const auto& p   = run.sample;
+						if (p.dispatch) {
+							const bool hit = (p.ud[0] == curr_lo8 || p.ud[1] == curr_lo8 ||
+							                  p.ud[2] == curr_lo8 || p.ud[3] == curr_lo8);
+							std::fprintf(stderr,
+							             "fg ui probe:   [%u..%u] dcb=%u CS   x%u cs=0x%llx gx=%u "
+							             "ud=[%08x,%08x,%08x,%08x]%s\n",
+							             run.first, run.last, p.dcb_seq, run.cnt,
+							             static_cast<unsigned long long>(p.shader), p.count, p.ud[0],
+							             p.ud[1], p.ud[2], p.ud[3], hit ? " <-- CURR_UD" : "");
+						} else {
+							const char* tag = p.cb0_va == fg.curr_va ? " <-- CURR_SWAP" : "";
+							std::fprintf(stderr,
+							             "fg ui probe:   [%u..%u] dcb=%u DRAW x%u cb0=0x%llx(%ux%u "
+							             "info=0x%08x mask=0x%x) blend=0x%08x z=0x%08x ps=0x%llx%s\n",
+							             run.first, run.last, p.dcb_seq, run.cnt,
+							             static_cast<unsigned long long>(p.cb0_va), p.cb0_w, p.cb0_h,
+							             p.cb0_info, p.cb_mask, p.blend0, p.db_ctrl,
+							             static_cast<unsigned long long>(p.shader), tag);
+						}
+					}
+				}
+			}
 			if (!run_copy && fg.curr_va != 0) {
 				add_ref(fg.curr_va, fg.out_size, false);
 			}
