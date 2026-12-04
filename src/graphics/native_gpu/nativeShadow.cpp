@@ -5148,7 +5148,21 @@ private:
 		const bool  clamp     = clamp_env != nullptr && clamp_env[0] != '\0'
 		                            ? clamp_env[0] != '0'
 		                            : !no_save && !KfdQueue::SaveAreaCoversLateCus(m_gem->KfdGpuId());
-		if (!clamp) {
+		// KYTY_NATIVE_GPU_ACB_CU_MASK=<hex>: the title's ACBs run on these CUs of each SE (SH0 in the low 16 bits,
+		// SH1 in the high ones), so the rest are free for the gfx ring, where Kyty's presentation runs: with every
+		// CU taken by the title's compute, a present or the copy of a frame flipped from the CPU waits for the
+		// frame's compute to drain (KYTY_FG_RUNTIME's generated frames, ~20 ms).
+		if (const char* mask_env = std::getenv("KYTY_NATIVE_GPU_ACB_CU_MASK"); mask_env != nullptr && mask_env[0] != '\0') {
+			const auto     init = m_submitter->InitCuMasks();
+			const uint32_t want = static_cast<uint32_t>(std::strtoul(mask_env, nullptr, 16));
+			std::array<uint32_t, 4> masks {};
+			for (size_t i = 0; i < masks.size(); i++) {
+				masks[i] = init[i] != 0 ? want : 0u;
+			}
+			m_acb_translator.SetComputeCuClamp(masks);
+			std::fprintf(stderr, "native shadow: ACB CU masks 0x%08x 0x%08x 0x%08x 0x%08x (KYTY_NATIVE_GPU_ACB_CU_MASK)\n", masks[0], masks[1],
+			             masks[2], masks[3]);
+		} else if (!clamp) {
 			std::fprintf(stderr, "native shadow: ACBs on every CU (%s)\n",
 			             no_save ? "KFD drains preempted queues, cwsr_enable=0" : "KFD's wave save areas hold them all");
 		} else {
