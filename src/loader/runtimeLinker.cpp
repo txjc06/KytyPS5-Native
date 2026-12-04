@@ -21,6 +21,7 @@
 #include "kernel/memory.h"
 #include "kernel/pthread.h"
 #include "loader/elf.h"
+#include "loader/frameGen.h"
 #include "loader/gamePatch.h"
 #include "loader/guestInstructionPatcher.h"
 #include "loader/jit.h"
@@ -1545,6 +1546,12 @@ void RuntimeLinker::Execute(const std::filesystem::path& game_patch) {
 		                      m_programs)) {
 			EXIT("Failed to apply game cheat\n");
 		}
+	}
+	// KYTY_FG_RUNTIME: a frame generation runtime goes into the title here, relocated and patched but not yet
+	// run, as its PS5 payload installs it into a stopped title. A failed install says why and leaves the title as
+	// it was.
+	if (!m_programs.empty()) {
+		FrameGen::InstallIfRequested(m_programs.front(), m_symbols.get());
 	}
 	Common::WriteFpEnv(Common::GuestFpEnv);
 	if (libc != nullptr && libc->dynamic_info->init_vaddr != 0) {
