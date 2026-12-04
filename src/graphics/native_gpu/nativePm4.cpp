@@ -5452,18 +5452,27 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 			body.push_back(off);
 			body.insert(body.end(), v.begin(), v.end());
 		};
+		// Ensure full unthrottled CU dispatch for both passes: the title's last gfx compute pass
+		// may have restricted COMPUTE_RESOURCE_LIMITS or COMPUTE_STATIC_THREAD_MGMT_SE0..3.
+		set(0x215u, {0u, PatchSh(0x216u, 0xffffffffu), PatchSh(0x217u, 0xffffffffu), 0u, PatchSh(0x219u, 0xffffffffu),
+		             PatchSh(0x21Au, 0xffffffffu)});
 		set(0x20Cu, {static_cast<uint32_t>(m_display_copy_shader >> 8u), static_cast<uint32_t>(m_display_copy_shader >> 40u)}); // PGM_LO/HI
 		// RSRC1: 8 VGPRs, 32 SGPRs, denorms, DX10_CLAMP, MEM_ORDERED. RSRC2: four user SGPRs (the descriptors, the
 		// source's DCC dwords), then the group's x and y; the thread's x and y in v0 and v1.
 		set(0x212u, {1u | (3u << 6u) | (0xc0u << 12u) | (1u << 21u) | (1u << 30u), (4u << 1u) | (1u << 7u) | (1u << 8u) | (1u << 11u)});
+		set(0x228u, {0u});
 		set(0x204u, {0u, 0u, 0u, 8u, 8u, 1u}); // START_X..Z, NUM_THREAD_X..Z
 		set(0x240u, {static_cast<uint32_t>(copy->table), static_cast<uint32_t>(copy->table >> 32u), copy->dcc6, copy->dcc7}); // USER_DATA_0..3
 		body.push_back(Pkt3(IT_DISPATCH_DIRECT, 4, true));
 		// COMPUTE_SHADER_EN, FORCE_START_AT_0, ORDER_MODE.
 		body.insert(body.end(), {(copy->width + 7u) / 8u, (copy->height + 7u) / 8u, 1u, 1u | (1u << 2u) | (1u << 6u)});
 		if (run_fg) {
-			// Flush displayCopy.s's writes to plain[curr] and invalidate caches before fg_blend.s samples curr/prev/vel/depth.
-			emit_barrier(true);
+			// Wait for displayCopy.s compute stores to land in GL2, then invalidate only L0/L1/scalar caches
+			// (no GL2_INV/WB or full EOP pipe drain) so plain[curr] stays warm in GL2 for fg_blend.s.
+			body.push_back(Pkt3(IT_EVENT_WRITE, 1, false));
+			body.push_back(0x7u | (4u << 8u)); // CS_PARTIAL_FLUSH
+			body.push_back(Pkt3(IT_ACQUIRE_MEM, 7, false));
+			body.insert(body.end(), {0u, 0xffffffffu, 0xffffffu, 0u, 0u, 0xau, 0x200u | 0x100u | 0x80u}); // GL1_INV | GLV_INV | GLK_INV
 			set(0x20Cu, {static_cast<uint32_t>(fg.shader_va >> 8u), static_cast<uint32_t>(fg.shader_va >> 40u)});
 			set(0x212u, {fg.rsrc1, fg.rsrc2});
 			set(0x228u, {0u});
@@ -5480,7 +5489,8 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 		}
 		// The title's compute registers again, those it has written.
 		for (const uint32_t off:
-		     {0x20Cu, 0x20Du, 0x212u, 0x213u, 0x228u, 0x204u, 0x205u, 0x206u, 0x207u, 0x208u, 0x209u, 0x240u, 0x241u, 0x242u, 0x243u}) {
+		     {0x20Cu, 0x20Du, 0x212u, 0x213u, 0x215u, 0x216u, 0x217u, 0x218u, 0x219u, 0x21Au, 0x228u,
+		      0x204u, 0x205u, 0x206u, 0x207u, 0x208u, 0x209u, 0x240u, 0x241u, 0x242u, 0x243u}) {
 			if (sh.count(off) != 0) {
 				EmitSet(body, IT_SET_SH_REG, off, PatchSh(off, reg(sh, off)), true);
 			}

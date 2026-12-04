@@ -1471,6 +1471,28 @@ bool InlineFgEnabled() {
 	return on;
 }
 
+struct FgPacingStats {
+	std::atomic<uint64_t> inline_sched {0};
+	std::atomic<uint64_t> inline_skip_seq {0};
+	std::atomic<uint64_t> inline_cut {0};
+	std::atomic<uint64_t> eop_done {0};
+	std::atomic<uint64_t> eop_miss {0};
+	std::atomic<uint64_t> cpu_reserved {0};
+	std::atomic<uint64_t> cpu_refused {0};
+	std::atomic<uint64_t> cpu_dropped {0};
+	std::atomic<uint64_t> shown_real {0};
+	std::atomic<uint64_t> shown_gen {0};
+	std::atomic<uint64_t> all_gap1 {0};
+	std::atomic<uint64_t> all_gap2 {0};
+	std::atomic<uint64_t> all_gap3p {0};
+	std::atomic<uint64_t> real_gap1 {0};
+	std::atomic<uint64_t> real_gap2 {0};
+	std::atomic<uint64_t> real_gap3p {0};
+	uint64_t              last_shown_vblank {0};
+	uint64_t              last_real_vblank {0};
+};
+FgPacingStats g_fg_stats;
+
 bool InlineFgActive() {
 	if (!InlineFgEnabled()) {
 		return false;
@@ -1484,6 +1506,21 @@ bool InlineFgActive() {
 		return false;
 	}
 	return __atomic_load_n(reinterpret_cast<const uint32_t*>(fg_buf_va + kFgInlineOffset), __ATOMIC_ACQUIRE) != 0u;
+}
+
+void MarkInlineFgReady() {
+	const uint64_t ctx_va = Loader::FrameGen::ContextVa();
+	if (ctx_va == 0) {
+		return;
+	}
+	const uint64_t fg_buf_va = *reinterpret_cast<const volatile uint64_t*>(ctx_va + 0x38u);
+	if (fg_buf_va == 0) {
+		return;
+	}
+	auto* flag = reinterpret_cast<uint32_t*>(fg_buf_va + kFgInlineOffset);
+	if (__atomic_load_n(flag, __ATOMIC_RELAXED) == 1u) {
+		__atomic_store_n(flag, 2u, __ATOMIC_RELEASE);
+	}
 }
 
 uint64_t TsharpBaseVa(const uint32_t td[8]) {
@@ -1559,13 +1596,6 @@ void TryScheduleInlineFg(VideoOutConfig& port, int index, uint32_t ctx) {
 	if (!have_h || h.ready != 1u || h.shader_va == 0 || h.fg_buf_va != fg_buf_va || h.rsrc1 == 0 || h.rsrc2 == 0) {
 		return;
 	}
-	// Only schedule on real upscaled gameplay frames (handoff.seq advances once per TAA2U/PSSR Execute);
-	// skips menus/loading screens so stale depth/velocity descriptors are never sampled.
-	static std::atomic<uint32_t> s_last_seq {0};
-	uint32_t                     prev_seq = s_last_seq.load(std::memory_order_relaxed);
-	if (h.seq == prev_seq || !s_last_seq.compare_exchange_strong(prev_seq, h.seq, std::memory_order_acq_rel)) {
-		return;
-	}
 
 	const int            fg_idx = 2 + (index & 1);
 	VideoOutBuffer       buf_curr {};
@@ -1610,6 +1640,14 @@ void TryScheduleInlineFg(VideoOutConfig& port, int index, uint32_t ctx) {
 	const uint32_t width  = group.attribute.width;
 	const uint32_t height = group.attribute.height;
 	if (width < 64u || height < 64u) {
+		return;
+	}
+	// Only schedule on real upscaled gameplay frames (handoff.seq advances once per TAA2U/PSSR Execute);
+	// skips menus/loading screens so stale depth/velocity descriptors are never sampled.
+	static std::atomic<uint32_t> s_last_seq {0};
+	uint32_t                     prev_seq = s_last_seq.load(std::memory_order_relaxed);
+	if (h.seq == prev_seq || !s_last_seq.compare_exchange_strong(prev_seq, h.seq, std::memory_order_acq_rel)) {
+		g_fg_stats.inline_skip_seq.fetch_add(1, std::memory_order_relaxed);
 		return;
 	}
 	uint32_t img_fmt = h.img_fmt != 0u ? h.img_fmt : 0x32u;
@@ -1718,7 +1756,15 @@ void TryScheduleInlineFg(VideoOutConfig& port, int index, uint32_t ctx) {
 	dt[79] = 0u;
 
 	std::atomic_thread_fence(std::memory_order_release);
-	__atomic_store_n(reinterpret_cast<uint32_t*>(fg_buf_va + kFgInlineOffset), 1u, __ATOMIC_RELEASE);
+	{
+		uint32_t expected = 0u;
+		__atomic_compare_exchange_n(reinterpret_cast<uint32_t*>(fg_buf_va + kFgInlineOffset), &expected, 1u, false,
+		                            __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+	}
+	g_fg_stats.inline_sched.fetch_add(1, std::memory_order_relaxed);
+	if (vel_ok == 0u) {
+		g_fg_stats.inline_cut.fetch_add(1, std::memory_order_relaxed);
+	}
 
 	Graphics::NativeGpu::NativeFgPass pass {};
 	pass.shader_va  = h.shader_va;
@@ -1812,6 +1858,7 @@ bool FlipQueue::Reserve(VideoOutConfig& cfg, int index, int flip_mode, int64_t f
 			r.base_id = cfg.current_flip_id;
 		}
 		if (r.base_id == 0) {
+			g_fg_stats.cpu_refused.fetch_add(1, std::memory_order_relaxed);
 			if (LogFlips()) {
 				std::fprintf(stderr, "flip [%.2f]: frame generation flip of buffer %d refused: base frame (flipArg %" PRId64 ") already replaced\n",
 				             FlipLogMs(), index, flip_arg);
@@ -1819,6 +1866,7 @@ bool FlipQueue::Reserve(VideoOutConfig& cfg, int index, int flip_mode, int64_t f
 			return false;
 		}
 		r.overtakes = true;
+		g_fg_stats.cpu_reserved.fetch_add(1, std::memory_order_relaxed);
 	}
 	pending.push_back(r);
 	request_id = r.id;
@@ -1840,6 +1888,21 @@ bool FlipQueue::Reserve(VideoOutConfig& cfg, int index, int flip_mode, int64_t f
 }
 
 FlipQueue::~FlipQueue() {
+	if (FrameGenFlips() && g_fg_stats.shown_real.load(std::memory_order_relaxed) > 0) {
+		std::fprintf(
+		    stderr,
+		    "frame gen summary: shown real=%" PRIu64 " gen=%" PRIu64 " (all_gaps 1v=%" PRIu64 " 2v=%" PRIu64 " 3v+=%" PRIu64
+		    "; real_gaps 1v=%" PRIu64 " 2v=%" PRIu64 " 3v+=%" PRIu64 ") inline(sched=%" PRIu64 " eop=%" PRIu64 " miss=%" PRIu64
+		    " skip_seq=%" PRIu64 " cut=%" PRIu64 ") flips(cpu=%" PRIu64 " refused=%" PRIu64 " dropped=%" PRIu64 ")\n",
+		    g_fg_stats.shown_real.load(std::memory_order_relaxed), g_fg_stats.shown_gen.load(std::memory_order_relaxed),
+		    g_fg_stats.all_gap1.load(std::memory_order_relaxed), g_fg_stats.all_gap2.load(std::memory_order_relaxed),
+		    g_fg_stats.all_gap3p.load(std::memory_order_relaxed), g_fg_stats.real_gap1.load(std::memory_order_relaxed),
+		    g_fg_stats.real_gap2.load(std::memory_order_relaxed), g_fg_stats.real_gap3p.load(std::memory_order_relaxed),
+		    g_fg_stats.inline_sched.load(std::memory_order_relaxed), g_fg_stats.eop_done.load(std::memory_order_relaxed),
+		    g_fg_stats.eop_miss.load(std::memory_order_relaxed), g_fg_stats.inline_skip_seq.load(std::memory_order_relaxed),
+		    g_fg_stats.inline_cut.load(std::memory_order_relaxed), g_fg_stats.cpu_reserved.load(std::memory_order_relaxed),
+		    g_fg_stats.cpu_refused.load(std::memory_order_relaxed), g_fg_stats.cpu_dropped.load(std::memory_order_relaxed));
+	}
 	for (auto* queue: {&m_requests, &m_cpu_requests, &m_cancelled_requests}) {
 		for (auto& request: *queue) {
 			if (request.frame != nullptr) {
@@ -2193,10 +2256,18 @@ bool FlipQueue::TakeEopFlip(uint32_t ctx, uint64_t& request_id) {
 			request_id         = request->id;
 			if (queue == &m_requests && FrameGenFlips()) {
 				const bool inline_done = Graphics::NativeGpu::ShadowTakeFgPassDone(ctx);
+				if (inline_done) {
+					g_fg_stats.eop_done.fetch_add(1, std::memory_order_relaxed);
+				} else if (InlineFgActive()) {
+					g_fg_stats.eop_miss.fetch_add(1, std::memory_order_relaxed);
+				}
 				if (!InlineFgActive() || inline_done) {
 					request->cfg->fg_rendered_time  = LibKernel::KernelGetProcessTime();
 					request->cfg->fg_rendered_index = request->index;
 					request->cfg->fg_rendered_arg   = request->flip_arg;
+					if (inline_done) {
+						MarkInlineFgReady();
+					}
 				}
 			}
 			// The release wrote 1 into the label before its interrupt; a Flip that took the buffer off the screen in
@@ -2357,6 +2428,7 @@ bool FlipQueue::Flip(bool vrr, double now) {
 			m_presenter.Discard(*hidden);
 		}
 		if (stale != nullptr) {
+			g_fg_stats.cpu_dropped.fetch_add(1, std::memory_order_relaxed);
 			m_presenter.Discard(*stale);
 			if (LogFlips()) {
 				std::fprintf(stderr, "flip [%.2f] %" PRIu64 ": generated frame dropped, a newer frame is on screen\n", FlipLogMs(), group);
@@ -2388,6 +2460,36 @@ bool FlipQueue::Flip(bool vrr, double now) {
 		r.cfg->flip_vblank = r.cfg->vblank_status.count;
 		if (r.source == FlipRequestSource::GpuEop) {
 			r.cfg->fg_real_vblank = r.cfg->vblank_status.count;
+		}
+		if (FrameGenFlips() && r.cfg->bus == VIDEO_OUT_BUS_TYPE_MAIN && stale == nullptr) {
+			const uint64_t vb = r.cfg->vblank_status.count;
+			if (g_fg_stats.last_shown_vblank != 0 && vb >= g_fg_stats.last_shown_vblank) {
+				const uint64_t g = vb - g_fg_stats.last_shown_vblank;
+				if (g <= 1) {
+					g_fg_stats.all_gap1.fetch_add(1, std::memory_order_relaxed);
+				} else if (g == 2) {
+					g_fg_stats.all_gap2.fetch_add(1, std::memory_order_relaxed);
+				} else {
+					g_fg_stats.all_gap3p.fetch_add(1, std::memory_order_relaxed);
+				}
+			}
+			g_fg_stats.last_shown_vblank = vb;
+			if (r.index >= 2) {
+				g_fg_stats.shown_gen.fetch_add(1, std::memory_order_relaxed);
+			} else {
+				g_fg_stats.shown_real.fetch_add(1, std::memory_order_relaxed);
+				if (g_fg_stats.last_real_vblank != 0 && vb >= g_fg_stats.last_real_vblank) {
+					const uint64_t g = vb - g_fg_stats.last_real_vblank;
+					if (g <= 1) {
+						g_fg_stats.real_gap1.fetch_add(1, std::memory_order_relaxed);
+					} else if (g == 2) {
+						g_fg_stats.real_gap2.fetch_add(1, std::memory_order_relaxed);
+					} else {
+						g_fg_stats.real_gap3p.fetch_add(1, std::memory_order_relaxed);
+					}
+				}
+				g_fg_stats.last_real_vblank = vb;
+			}
 		}
 		if (vrr) {
 			r.cfg->vrr_flip_time = now;
