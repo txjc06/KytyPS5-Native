@@ -1818,11 +1818,12 @@ void TryScheduleInlineFg(VideoOutConfig& port, int index, uint32_t ctx) {
 	dt[69] = 0x00000000u;
 	dt[70] = 0x00500000u;
 	dt[71] = 0x00000000u;
-	// +0x120: hud_br_y, hud_bc_x0, hud_bc_x1, hud_bc_y
+	// +0x120: hud_br_y, hud_bc_x0, hud_bc_x1, hud_bc_y (full 1-3 line subtitle & bottom-center HUD zone,
+	// seamlessly overlapping hud_mm_x=880 and hud_br_x=2920 so wide or multi-line subtitles never warp)
 	dt[72] = (height * 1520u) / 2160u;
-	dt[73] = (width * 1040u) / 3840u;
-	dt[74] = (width * 2800u) / 3840u;
-	dt[75] = (height * 1900u) / 2160u;
+	dt[73] = (width * 840u) / 3840u;
+	dt[74] = (width * 3000u) / 3840u;
+	dt[75] = (height * 1760u) / 2160u;
 	// +0x130: ret_x0, ret_y0, 0, 0
 	dt[76] = (width >> 1u) - 24u;
 	dt[77] = (height >> 1u) - 24u;
