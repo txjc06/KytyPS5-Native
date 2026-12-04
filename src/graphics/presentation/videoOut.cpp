@@ -1809,21 +1809,29 @@ void TryScheduleInlineFg(VideoOutConfig& port, int index, uint32_t ctx) {
 	dt[33] = vel_h;
 	dt[34] = vel_ok;
 	dt[35] = width - 1u;
+	// Pre-UI direct inline FG (default ON when DisplayCopyMode()==2 and uncompressed): fg_blend.s runs
+	// before GTA VI's 2D UI composite draw and the UI is replayed natively onto out_va, so 0% of the
+	// 3D viewport needs fixed HUD freeze boxes. Escape hatch KYTY_FG_PRE_UI=0 restores fixed HUD masks.
+	static const bool pre_ui_enabled = [] {
+		const char* v = std::getenv("KYTY_FG_PRE_UI");
+		return v == nullptr || v[0] != '0';
+	}();
+	const bool use_pre_ui = pre_ui_enabled && !compressed && curr_plain == 0 && fg_plain == 0;
 	// +0x90: max_y, hud_tl_x, hud_tl_y, hud_tr_x
 	dt[36] = height - 1u;
-	dt[37] = (width * 1120u) / 3840u;
-	dt[38] = (height * 560u) / 2160u;
-	dt[39] = (width * 2720u) / 3840u;
+	dt[37] = use_pre_ui ? 0u : (width * 1120u) / 3840u;
+	dt[38] = use_pre_ui ? 0u : (height * 560u) / 2160u;
+	dt[39] = use_pre_ui ? width : (width * 2720u) / 3840u;
 	// +0xa0: IEEE-754 bits of 1/out_w, 1/out_h, 0.5*out_w, 0.5*out_h
 	dt[40] = std::bit_cast<uint32_t>(1.0f / static_cast<float>(width));
 	dt[41] = std::bit_cast<uint32_t>(1.0f / static_cast<float>(height));
 	dt[42] = std::bit_cast<uint32_t>(0.5f * static_cast<float>(width));
 	dt[43] = std::bit_cast<uint32_t>(0.5f * static_cast<float>(height));
 	// +0xb0: hud_tr_y, hud_mm_x, hud_mm_y, hud_br_x
-	dt[44] = (height * 520u) / 2160u;
-	dt[45] = (width * 960u) / 3840u;
-	dt[46] = (height * 1160u) / 2160u;
-	dt[47] = (width * 2840u) / 3840u;
+	dt[44] = use_pre_ui ? 0u : (height * 520u) / 2160u;
+	dt[45] = use_pre_ui ? 0u : (width * 960u) / 3840u;
+	dt[46] = use_pre_ui ? height : (height * 1160u) / 2160u;
+	dt[47] = use_pre_ui ? width : (width * 2840u) / 3840u;
 	// +0xc0: depth T# + +0xe0..+0x10c: static camera reprojection S (4x3)
 	uint32_t dep_ok = 0u;
 	if (vel_ok != 0u && h.dep_td[0] != 0u && width == h.out_w && height == h.out_h) {
@@ -1856,15 +1864,14 @@ void TryScheduleInlineFg(VideoOutConfig& port, int index, uint32_t ctx) {
 	dt[69] = 0x00000000u;
 	dt[70] = 0x00500000u;
 	dt[71] = 0x00000000u;
-	// +0x120: hud_br_y, hud_bc_x0, hud_bc_x1, hud_bc_y (side popups + full 1-3 line subtitle zone,
-	// seamlessly overlapping hud_mm_x=960 and hud_br_x=2840 so wide/multi-line subtitles never warp)
-	dt[72] = (height * 1100u) / 2160u;
-	dt[73] = (width * 840u) / 3840u;
-	dt[74] = (width * 3000u) / 3840u;
-	dt[75] = (height * 1760u) / 2160u;
+	// +0x120: hud_br_y, hud_bc_x0, hud_bc_x1, hud_bc_y (disabled under pre-UI FG; widened fallback otherwise)
+	dt[72] = use_pre_ui ? height : (height * 1100u) / 2160u;
+	dt[73] = use_pre_ui ? width : (width * 840u) / 3840u;
+	dt[74] = use_pre_ui ? 0u : (width * 3000u) / 3840u;
+	dt[75] = use_pre_ui ? height : (height * 1760u) / 2160u;
 	// +0x130: ret_x0, ret_y0, 0, 0
-	dt[76] = (width >> 1u) - 24u;
-	dt[77] = (height >> 1u) - 24u;
+	dt[76] = use_pre_ui ? 0x80000000u : ((width >> 1u) - 24u);
+	dt[77] = use_pre_ui ? 0x80000000u : ((height >> 1u) - 24u);
 	dt[78] = 0u;
 	dt[79] = 0u;
 

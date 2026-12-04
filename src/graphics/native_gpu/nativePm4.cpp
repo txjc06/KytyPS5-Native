@@ -178,7 +178,7 @@ struct FgUiProbeState {
 			if (v != nullptr && v[0] != '\0') {
 				return static_cast<uint32_t>(std::strtoul(v, nullptr, 0));
 			}
-			return 300u;
+			return 0u;
 		}();
 		return target;
 	}
@@ -5559,7 +5559,141 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 	};
 	// SetDisplayCopies: the pass that fills the plain copy of the video-out buffer a flip shows: the buffer (by its
 	// flip label) the flip's interrupt context was reserved for, or the one whose label this release writes.
+	// Pre-UI inline FG: when the DCB ends with a zero-copy inline FG flip (`curr_va` direct, no displayCopy.s),
+	// pre-scan for its flip RELEASE_MEM so fg_blend.s can run right BEFORE the first alpha-blended 2D UI overlay
+	// draw onto `curr_va` (e.g., GTA VI's final 4K UI composite draw), and replay that UI draw cleanly onto `out_va`
+	// so UI elements never receive motion vectors and 100% of the 3D viewport runs at 60 FPS with zero HUD boxes.
+	static const bool pre_ui_fg_enabled = [] {
+		const char* v = std::getenv("KYTY_FG_PRE_UI");
+		return v == nullptr || v[0] != '0';
+	}();
+	FgPass   pre_fg {};
+	uint32_t pre_fg_ctx        = 0;
+	bool     pre_fg_ready      = false;
+	bool     pre_fg_dispatched = false;
+	if (!m_compute_ring && m_display_fg_pass != nullptr && pre_ui_fg_enabled) {
+		for (size_t p = 0; p < dcb.size();) {
+			const uint32_t ph = dcb[p];
+			if ((ph >> 30u) != 3u) {
+				break;
+			}
+			const uint32_t ps = PacketSizeDw(ph);
+			if (ps == 0 || p + ps > dcb.size()) {
+				break;
+			}
+			if (((ph >> 8u) & 0xffu) == IT_RELEASE_MEM && ((ph >> 16u) & 0x3fffu) >= 6u && p + 8u <= dcb.size() &&
+			    (dcb[p + 7u] & (1u << 27u)) != 0) {
+				const uint32_t fctx   = dcb[p + 7u] & 0x0fffffffu;
+				const uint64_t flabel = static_cast<uint64_t>(dcb[p + 3u]) | (static_cast<uint64_t>(dcb[p + 4u]) << 32u);
+				const uint64_t fres   = m_display_flip_source != nullptr ? m_display_flip_source(fctx) : 0;
+				const uint64_t fwant  = fres != 0 ? fres : flabel;
+				const bool has_copy   = std::any_of(display_copies.begin(), display_copies.end(),
+				                                    [&](const DisplayCopy& c) { return c.label == fwant; });
+				FgPass     cand {};
+				if (!has_copy && m_display_fg_pass(fctx, &cand) && cand.curr_va != 0 && cand.out_va != 0 &&
+				    cand.shader_va != 0 && cand.desc_va != 0 && cand.width != 0 && cand.height != 0) {
+					pre_fg       = cand;
+					pre_fg_ctx   = fctx;
+					pre_fg_ready = true;
+					break;
+				}
+			}
+			p += ps;
+		}
+	}
+	auto emit_pre_ui_fg = [&]() {
+		// Flush pure-3D CB writes to curr_va + depth HTILE metadata before fg_blend.s samples them.
+		body.push_back(Pkt3(IT_EVENT_WRITE, 1, false));
+		body.push_back(0x2eu); // FLUSH_AND_INV_CB_META
+		body.push_back(Pkt3(IT_EVENT_WRITE, 1, false));
+		body.push_back(0x2cu); // FLUSH_AND_INV_DB_META
+		emit_barrier(true);
+		auto set = [&](uint32_t off, std::initializer_list<uint32_t> v) {
+			body.push_back(Pkt3(IT_SET_SH_REG, 1u + static_cast<uint32_t>(v.size()), true));
+			body.push_back(off);
+			body.insert(body.end(), v.begin(), v.end());
+		};
+		set(0x215u, {0u, PatchSh(0x216u, 0xffffffffu), PatchSh(0x217u, 0xffffffffu)});
+		set(0x219u, {PatchSh(0x219u, 0xffffffffu), PatchSh(0x21Au, 0xffffffffu)});
+		set(0x20Cu, {static_cast<uint32_t>(pre_fg.shader_va >> 8u), static_cast<uint32_t>(pre_fg.shader_va >> 40u)});
+		set(0x212u, {pre_fg.rsrc1, pre_fg.rsrc2});
+		set(0x228u, {0u});
+		set(0x204u, {0u, 0u, 0u, 8u, 8u, 1u});
+		set(0x240u, {static_cast<uint32_t>(pre_fg.desc_va), static_cast<uint32_t>(pre_fg.desc_va >> 32u)});
+		body.push_back(Pkt3(IT_DISPATCH_DIRECT, 4, true));
+		body.insert(body.end(),
+		            {(pre_fg.width + 7u) / 8u, (pre_fg.height + 7u) / 8u, 1u, 1u | (1u << 2u) | (1u << 6u)});
+		// Drain compute stores to out_va AND invalidate CB/GL1/GLV/GL2 so the immediately following
+		// replayed UI alpha-blend draw into out_va reads fresh interpolated 3D pixels with zero stale CB cache.
+		body.push_back(Pkt3(IT_EVENT_WRITE, 1, false));
+		body.push_back(0x7u | (4u << 8u)); // CS_PARTIAL_FLUSH
+		emit_barrier(true);
+		for (const uint32_t off:
+		     {0x20Cu, 0x20Du, 0x212u, 0x213u, 0x215u, 0x216u, 0x217u, 0x219u, 0x21Au, 0x228u,
+		      0x204u, 0x205u, 0x206u, 0x207u, 0x208u, 0x209u, 0x240u, 0x241u, 0x242u, 0x243u}) {
+			if (sh.count(off) != 0) {
+				EmitSet(body, IT_SET_SH_REG, off, PatchSh(off, reg(sh, off)), true);
+			}
+		}
+		add_ref(pre_fg.curr_va, pre_fg.out_size, false);
+		add_ref(pre_fg.out_va, pre_fg.out_size, false);
+		add_ref(pre_fg.prev_va, pre_fg.out_size, false);
+		add_ref(pre_fg.scratch_va, 0x20000u, false);
+		if (pre_fg.vel_va != 0) {
+			add_ref(pre_fg.vel_va, m_guess_span, false);
+		}
+		if (pre_fg.depth_va != 0) {
+			add_ref(pre_fg.depth_va, m_guess_span, false);
+		}
+		r.fg_passes.emplace_back(pre_fg_ctx, pre_fg.fg_label);
+		pre_fg_dispatched = true;
+		seg_effects       = true;
+		if (static std::atomic<bool> logged_pre_ui {false}; !logged_pre_ui.exchange(true)) {
+			std::fprintf(stderr,
+			             "native shadow: frame gen pre-UI inline dispatch active (fg_blend before UI composite, "
+			             "UI draw replayed onto fg output 0x%llx)\n",
+			             static_cast<unsigned long long>(pre_fg.out_va));
+		}
+	};
+	auto is_pre_ui_draw = [&]() -> bool {
+		if (!pre_fg_ready || cond.active || m_fence_va == 0) {
+			return false;
+		}
+		if (stale(kCbColor0Base) || stale(kCbColor0BaseExt)) {
+			return false;
+		}
+		const uint64_t cb0 = (static_cast<uint64_t>(reg(cx, kCbColor0Base)) << 8u) |
+		                     (static_cast<uint64_t>(reg(cx, kCbColor0BaseExt) & 0xffu) << 40u);
+		if (cb0 != pre_fg.curr_va) {
+			return false;
+		}
+		const uint32_t info   = reg(cx, kCbColor0Info);
+		const uint32_t mask   = reg(cx, kCbTargetMask);
+		const uint32_t blend0 = reg(cx, kCbBlend0Control);
+		const uint32_t db     = reg(cx, kDbDepthControl);
+		if (((info >> 2u) & 0x1fu) == 0 || (info & kCbDccEnable) != 0 || (mask & 0xfu) == 0 ||
+		    (blend0 & (1u << 30u)) == 0 || (db & 6u) != 0) {
+			return false;
+		}
+		if (!m_skip_ps.empty()) {
+			const uint64_t ps = (static_cast<uint64_t>(reg(sh, 0x008)) << 8u) |
+			                    (static_cast<uint64_t>(reg(sh, 0x009)) << 40u);
+			if (m_skip_ps.count(ps) != 0) {
+				return false;
+			}
+		}
+		return true;
+	};
 	auto emit_display_copy = [&](uint64_t label, uint32_t ctx) {
+		if (pre_fg_dispatched && ctx == pre_fg_ctx) {
+			// fg_blend.s already ran on pure 3D curr_va and UI draw(s) were replayed onto out_va:
+			// flush CB writes for both curr_va and out_va before the flip RELEASE_MEM.
+			body.push_back(Pkt3(IT_EVENT_WRITE, 1, false));
+			body.push_back(0x2eu);
+			emit_barrier(true);
+			seg_effects = true;
+			return;
+		}
 		// A title registers one buffer under several indices, with different formats: the flip's own index decides.
 		const uint64_t reserved = m_display_flip_source != nullptr ? m_display_flip_source(ctx) : 0;
 		const uint64_t wanted   = reserved != 0 ? reserved : label;
@@ -5908,6 +6042,26 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 				case IT_DMA_DATA:
 					flush_points();
 					irq_pending = false;
+					break;
+				default: break;
+			}
+		}
+		bool ui_replay = false;
+		if (pre_fg_ready) {
+			switch (op) {
+				case IT_DRAW_INDEX_AUTO:
+				case IT_DRAW_INDEX_2:
+				case IT_DRAW_INDEX_OFFSET_2:
+				case IT_DRAW_INDIRECT:
+				case IT_DRAW_INDEX_INDIRECT:
+				case IT_DRAW_INDIRECT_MULTI:
+				case IT_DRAW_INDEX_INDIRECT_MULTI:
+					if (is_pre_ui_draw()) {
+						if (!pre_fg_dispatched) {
+							emit_pre_ui_fg();
+						}
+						ui_replay = true;
+					}
 					break;
 				default: break;
 			}
@@ -7261,7 +7415,11 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 				} else {
 					pfp_sync_me();
 					set_typed_base(false);
-					pass_on(dw, size, body_before, segs_before, in_place);
+					if (ui_replay) {
+						AppendDwords(body, dcb.data() + dw, size);
+					} else {
+						pass_on(dw, size, body_before, segs_before, in_place);
+					}
 				}
 				stats.draws++;
 				collect_refs();
@@ -7677,6 +7835,19 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 			body[body_before] = header;
 		}
 		if (IsWork(op)) {
+			seg_effects = true;
+		}
+		if (ui_replay) {
+			// Replay the 2D UI overlay draw onto pre_fg.out_va (interpolated 3D) and restore CB0 to curr_va.
+			const uint32_t orig_lo = PatchContext(kCbColor0Base, reg(cx, kCbColor0Base));
+			const uint32_t orig_hi = PatchContext(kCbColor0BaseExt, reg(cx, kCbColor0BaseExt));
+			const uint32_t out_lo  = static_cast<uint32_t>(pre_fg.out_va >> 8u);
+			const uint32_t out_hi  = static_cast<uint32_t>((pre_fg.out_va >> 40u) & 0xffu);
+			EmitSet(body, IT_SET_CONTEXT_REG, kCbColor0Base, out_lo, false);
+			EmitSet(body, IT_SET_CONTEXT_REG, kCbColor0BaseExt, out_hi, false);
+			AppendDwords(body, dcb.data() + dw, size);
+			EmitSet(body, IT_SET_CONTEXT_REG, kCbColor0Base, orig_lo, false);
+			EmitSet(body, IT_SET_CONTEXT_REG, kCbColor0BaseExt, orig_hi, false);
 			seg_effects = true;
 		}
 		// A first segment that only writes registers is dropped without CP shadowing: the next segment's preamble
