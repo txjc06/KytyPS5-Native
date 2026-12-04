@@ -389,7 +389,6 @@ private:
 	// Whether a pending request of the buffer holds it (IsSafeForRendering).
 	static bool HoldsBuffer(const Request& r, uint64_t before, uint64_t eop_mark);
 	// Whether a request of r's port older than r and outside r's group is still pending.
-	static bool IsRendering(const Request& r);
 	bool OlderPendingOnPort(const Request& r) const;
 	// Whether a request of r's port older than r has not reached the display yet: one for the Vulkan
 	// presenter (until Flip shows it), or a direct one not sent yet.
@@ -1432,12 +1431,6 @@ static bool FrameGenFlips() {
 	return on;
 }
 
-// A GPU flip reserved when its command buffer was written whose end of pipe has not run: its frame is still
-// being rendered.
-bool FlipQueue::IsRendering(const Request& r) {
-	return r.source == FlipRequestSource::GpuEop && r.state == RequestState::Reserved && r.eop_order == 0;
-}
-
 bool FlipQueue::Reserve(VideoOutConfig& cfg, int index, int flip_mode, int64_t flip_arg, FlipRequestSource source,
                         uint64_t& request_id, size_t capacity) {
 	Common::LockGuard lock(m_mutex);
@@ -2000,7 +1993,8 @@ bool FlipQueue::Flip(bool vrr, double now) {
 		}
 	}
 	for (const auto& request: m_requests) {
-		gpu_queued += request.cfg == requests[0].cfg && request.source == FlipRequestSource::GpuEop;
+		gpu_queued += request.cfg == requests[0].cfg && request.source == FlipRequestSource::GpuEop &&
+		              request.state == RequestState::Ready;
 	}
 	m_mutex.Unlock();
 
@@ -2579,12 +2573,15 @@ void FlipQueue::GetFlipStatus(VideoOutConfig& cfg, VideoOutFlipStatus& out) {
 	Common::LockGuard lock(cfg.mutex);
 
 	out = cfg.flip_status;
-	// Frame generation: how many of the pending flips are the title's GPU flips, which a generated frame's flip
-	// goes before (Reserve), in a field the PS5 leaves 0, so the runtime waits only for its own.
+	// Frame generation: how many pending flips the runtime does not need to wait for, in a field the PS5 leaves 0.
+	// Title GPU flips go after generated flips (Reserve), and a generated flip already Ready or Presenting has
+	// finished copying buffer 2 into its own presenter frame, so the next generated flip can be queued right away.
 	if (FrameGenFlips()) {
 		Common::LockGuard queue_lock(m_mutex);
 		out.reserved2 = static_cast<uint32_t>(std::count_if(m_requests.begin(), m_requests.end(), [&cfg](const auto& r) {
-			return r.cfg == &cfg && r.source == FlipRequestSource::GpuEop;
+			return r.cfg == &cfg &&
+			       (r.source == FlipRequestSource::GpuEop ||
+			        (r.overtakes && (r.state == RequestState::Ready || r.state == RequestState::Presenting)));
 		}));
 		// The newest rendered frame, so the runtime generates from it without waiting for the screen.
 		if (cfg.fg_rendered_time != 0) {

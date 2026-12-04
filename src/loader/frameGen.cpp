@@ -47,10 +47,10 @@ constexpr uint64_t kEntrySubmitFlip       = 0x08;
 constexpr uint64_t kEntryTaa2uExec        = 0x10;
 constexpr uint64_t kEntryPssrExec         = 0x18;
 constexpr uint64_t kEntrySetFlipRate      = 0x20;
-// The main memory pool (64-bit immediates), shrunk by 32 MiB for the generated frame's buffer, as
-// with fg=1.
+// The main memory pool (64-bit immediates), shrunk by 64 MiB for the two double-buffered
+// generated-frame display buffers (buffers 2 and 3).
 constexpr uint64_t kPoolStock    = 0x185c00000;
-constexpr uint64_t kPoolFg       = kPoolStock - 0x02000000;
+constexpr uint64_t kPoolFg       = kPoolStock - 0x04000000;
 constexpr uint64_t kPoolRvas[10] = {0xc7a3e1,  0xc7a627,  0x148f3b7, 0x64a230e, 0x67a2cf2,
                                     0x8480de4, 0x84811d7, 0x85443a4, 0x8b032ec, 0x8b03968};
 
@@ -252,7 +252,7 @@ bool InstallIfRequested(Program* program, const SymbolDatabase* symbols) {
 		Write(base + h[0], &h[1], 8);
 	}
 	std::printf("frame gen: installed (HSgod fg_runtime %zu B at eboot+0x%llx, shader %u B, output "
-	            "%ux%u, main pool -32 MiB); "
+	            "%ux%u, main pool -64 MiB); "
 	            "RegisterBuffers2/SubmitFlip/SetFlipRate and TAA2U/PSSR Execute hooked\n",
 	            runtime.size(), static_cast<unsigned long long>(cave_rva), syms.shader_size,
 	            syms.out_w, syms.out_h);

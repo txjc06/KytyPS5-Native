@@ -922,15 +922,6 @@ public:
 		return promoted;
 	}
 
-	// KYTY_NATIVE_GPU_EXPORT_EXPLICIT=0: exported blocks sync implicitly, as before (CreateBo).
-	static bool ExportExplicitSync() {
-		static const bool on = [] {
-			const char* v = std::getenv("KYTY_NATIVE_GPU_EXPORT_EXPLICIT");
-			return v == nullptr || v[0] != '0';
-		}();
-		return on;
-	}
-
 	// The presenter reads display buffers through dma-bufs, which an always-valid buffer cannot export:
 	// the always-valid blocks behind guest addresses [vaddr, vaddr + size) move to ordinary buffers
 	// (data copied, views and GPU mappings moved over), listed in every submission again. `idle` runs
@@ -2112,21 +2103,16 @@ private:
 		return true;
 	}
 
-	// A cached GTT buffer (TTM zeroes it) exported as a dma-buf for CPU mappings. `explicit_sync`: a block
-	// the presenter reads display buffers from (ExportGuestRange), which is listed in every submission: with
-	// implicit sync each of them leaves a fence that the presenter's copy of a buffer in it waits for, so a
-	// CPU flip's copy waits for the frame the GPU is rendering. The presenter reads a display buffer only
-	// once its flip is queued, after the title's release (as CreateScanoutBo).
-	bool CreateBo(uint64_t size, Bo* out, bool explicit_sync = false) const {
+	// A cached GTT buffer (TTM zeroes it) exported as a dma-buf for CPU mappings.
+	bool CreateBo(uint64_t size, Bo* out) const {
 		if (m_kfd_memory) {
 			return CreateKfdBo(size, out);
 		}
 		union drm_amdgpu_gem_create c;
 		std::memset(&c, 0, sizeof(c));
-		c.in.bo_size      = size;
-		c.in.alignment    = 2ull * 1024 * 1024;
-		c.in.domains      = AMDGPU_GEM_DOMAIN_GTT;
-		c.in.domain_flags = explicit_sync ? AMDGPU_GEM_CREATE_EXPLICIT_SYNC : 0u;
+		c.in.bo_size   = size;
+		c.in.alignment = 2ull * 1024 * 1024;
+		c.in.domains   = AMDGPU_GEM_DOMAIN_GTT;
 		int r          = Ioctl(DRM_IOCTL_AMDGPU_GEM_CREATE, &c);
 		if (r != 0) {
 			std::fprintf(stderr, "GemBacking: GEM_CREATE of %llu MiB failed: %s\n",
@@ -2775,7 +2761,7 @@ private:
 		Block&         block = m_blocks[index];
 		const uint64_t start = index * BlockSize();
 		Bo             bo;
-		if (!(exportable ? CreateBo(block.size, &bo, ExportExplicitSync()) : CreateBlockBo(block.size, &bo))) {
+		if (!(exportable ? CreateBo(block.size, &bo) : CreateBlockBo(block.size, &bo))) {
 			return false;
 		}
 		uint8_t* bo_cpu   = MapBoWhole(bo, block.size);

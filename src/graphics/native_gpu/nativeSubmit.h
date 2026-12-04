@@ -82,29 +82,12 @@ public:
 		uint64_t seq       = 0;     // async mode: the submission to wait for
 	};
 
-	// The context's scheduling priority on the gfx ring, which Kyty's Vulkan presenter shares: the kernel
-	// runs a ring's jobs in submission order within a priority, so a CPU flip's copy (the presenter's) waits
-	// behind every job of the frame being rendered. KYTY_NATIVE_GPU_CTX_PRIORITY=low puts the title's
-	// below it, so the copy runs at the next job boundary; the default with KYTY_FG_RUNTIME, whose flips of
-	// generated frames are CPU flips in the middle of a frame. Lowering needs no privilege.
-	static int32_t ContextPriority() {
-		static const int32_t priority = [] {
-			const char* v  = std::getenv("KYTY_NATIVE_GPU_CTX_PRIORITY");
-			const char* fg = std::getenv("KYTY_FG_RUNTIME");
-			const bool  low =
-			    v != nullptr ? std::strcmp(v, "low") == 0 : (fg != nullptr && fg[0] != '\0');
-			return low ? AMDGPU_CTX_PRIORITY_LOW : AMDGPU_CTX_PRIORITY_UNSET;
-		}();
-		return priority;
-	}
-
 	// Allocates a context and the IB buffer on `drm_fd`. Returns nullptr on failure. With `gem` and
 	// KYTY_NATIVE_GPU_KFD_QUEUES=1 the IB buffer is a KFD buffer, so KFD queues can run IBs from it too.
 	static NativeSubmitter* Create(int drm_fd, GemBacking* gem = nullptr) {
 		union drm_amdgpu_ctx ctx;
 		std::memset(&ctx, 0, sizeof(ctx));
-		ctx.in.op       = AMDGPU_CTX_OP_ALLOC_CTX;
-		ctx.in.priority = ContextPriority();
+		ctx.in.op = AMDGPU_CTX_OP_ALLOC_CTX;
 		if (Ioctl(drm_fd, DRM_IOCTL_AMDGPU_CTX, &ctx) != 0) {
 			std::fprintf(stderr, "NativeSubmitter: context alloc failed: %s\n", std::strerror(errno));
 			return nullptr;
