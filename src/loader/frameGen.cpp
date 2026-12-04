@@ -1,6 +1,7 @@
 #include "loader/frameGen.h"
 
 #include "common/virtualMemory.h"
+#include "kernel/memory.h"
 #include "loader/runtimeLinker.h"
 #include "loader/symbolDatabase.h"
 
@@ -203,24 +204,39 @@ bool InstallIfRequested(Program* program, const SymbolDatabase* symbols) {
 	}
 
 	// A clean cave in the .text tail, searched from its top in 64-byte steps as the payload does.
-	const uint64_t span = kCaveEndRva - kCaveMinRva;
-	if (runtime.size() > span) {
-		return Fail("runtime larger than the cave");
+	// If game cheats (e.g. PPSA38500.json at 0x8f6b000..0x8f6b3ff) occupy the .text tail, fall back
+	// to an allocated executable page within 4 GiB above eboot base (fg_base() uses a 32-bit RVA).
+	uint64_t       cave_rva = 0;
+	const uint64_t span     = kCaveEndRva - kCaveMinRva;
+	if (runtime.size() <= span) {
+		for (uint64_t off = (span - runtime.size()) & ~uint64_t {0x3f};; off -= 0x40) {
+			const auto* p     = reinterpret_cast<const uint8_t*>(base + kCaveMinRva + off);
+			bool        clean = true;
+			for (size_t j = 0; j < runtime.size() && clean; j++) {
+				clean = p[j] == 0x00 || p[j] == 0x90 || p[j] == 0xcc;
+			}
+			if (clean) {
+				cave_rva = kCaveMinRva + off;
+				break;
+			}
+			if (off < 0x40) {
+				break;
+			}
+		}
 	}
-	uint64_t cave_rva = 0;
-	for (uint64_t off = (span - runtime.size()) & ~uint64_t {0x3f};; off -= 0x40) {
-		const auto* p     = reinterpret_cast<const uint8_t*>(base + kCaveMinRva + off);
-		bool        clean = true;
-		for (size_t j = 0; j < runtime.size() && clean; j++) {
-			clean = p[j] == 0x00 || p[j] == 0x90 || p[j] == 0xcc;
+	if (cave_rva == 0) {
+		constexpr uint64_t kPageSize  = 0x4000;
+		const uint64_t     cave_bytes = (runtime.size() + kPageSize - 1u) & ~(kPageSize - 1u);
+		const uint64_t     search     = (base + program->mapped_size + kPageSize - 1u) & ~(kPageSize - 1u);
+		const uint64_t     allocated  = Libs::LibKernel::Memory::AllocateRuntimeMemory(
+		    search, cave_bytes, Common::VirtualMemory::Mode::ExecuteReadWrite, "fg_runtime_cave", false);
+		if (allocated == 0 || allocated < base || allocated - base > 0xffffffffull) {
+			if (allocated != 0) {
+				Libs::LibKernel::Memory::FreeGuestMemory(allocated, cave_bytes);
+			}
+			return Fail("no clean cave in the .text tail and fallback allocation failed");
 		}
-		if (clean) {
-			cave_rva = kCaveMinRva + off;
-			break;
-		}
-		if (off < 0x40) {
-			return Fail("no clean cave in the .text tail");
-		}
+		cave_rva = allocated - base;
 	}
 	int patched = 0;
 	for (size_t i = 0; i + 4 <= runtime.size(); i++) {
