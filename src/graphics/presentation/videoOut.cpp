@@ -245,6 +245,11 @@ struct VideoOutConfig {
 	uint64_t                            pre_vblanks = 0;
 	uint64_t                            flip_vblank = 0; // vblank_status.count at the last flip.
 	uint64_t                            fg_real_vblank = 0; // the same at the last GPU flip (FrameGenFlips)
+	// FrameGenFlips: the newest GPU flip whose end of pipe ran (its frame is rendered): when, its buffer, its flipArg.
+	// Written and read under FlipQueue's mutex.
+	uint64_t fg_rendered_time  = 0;
+	int      fg_rendered_index = -1;
+	int64_t  fg_rendered_arg   = 0;
 	double                              vrr_flip_time = 0; // VRR: monotonic seconds of the last flip shown
 	VideoOutFlipStatus                  flip_status;
 	uint64_t                            current_flip_id = 0; // the request that put flip_status.currentBuffer on screen
@@ -366,10 +371,10 @@ private:
 		uint32_t pixmap;
 		double   direct_sent;     // monotonic seconds when it was sent to the display
 		double   direct_deadline; // the watchdog's limit for its CompleteNotify
-		// Frame generation (FrameGenFlips): a CPU flip shown before the port's GPU flips not shown yet, which
-		// wait for it, and the port's flip_status.count when it was reserved.
+		// Frame generation (FrameGenFlips): a CPU flip shown right after the title's flip with its flipArg, before
+		// the newer ones, which wait for it.
 		bool     overtakes;
-		uint64_t shown_at_reserve;
+		uint64_t base_id; // an overtaking flip's base: the title's flip it is shown right after
 	};
 	void SignalDoneLocked();
 	// A change that may let Flip show a group: wakes a VrrWait.
@@ -1486,12 +1491,27 @@ bool FlipQueue::Reserve(VideoOutConfig& cfg, int index, int flip_mode, int64_t f
 		}
 	}
 
-	// Frame generation: its CPU flip of a generated frame goes before the port's GPU flips not shown yet (they
-	// are newer frames: the runtime flips only while the screen shows the frame it extrapolated from), and
-	// those wait for it. If a real frame is shown before it all the same, it is dropped (Flip).
+	// Frame generation: its CPU flip of a generated frame carries the flipArg of the title's frame it extrapolates
+	// from (its base). It is shown right after that frame: it waits for the base and goes before the title's newer
+	// flips, which wait for it. A base already gone from the screen refuses it (the runtime counts a skip); one shown
+	// over it all the same drops it (Flip).
 	if (source == FlipRequestSource::Cpu && FrameGenFlips()) {
-		r.overtakes        = true;
-		r.shown_at_reserve = cfg.flip_status.count;
+		for (const auto& o: m_requests) {
+			if (o.cfg == &cfg && o.source == FlipRequestSource::GpuEop && o.flip_arg == flip_arg) {
+				r.base_id = o.id;
+			}
+		}
+		if (r.base_id == 0 && cfg.current_flip_source == FlipRequestSource::GpuEop && cfg.flip_status.flipArg == flip_arg) {
+			r.base_id = cfg.current_flip_id;
+		}
+		if (r.base_id == 0) {
+			if (LogFlips()) {
+				std::fprintf(stderr, "flip [%.2f]: frame generation flip of buffer %d refused: base frame (flipArg %" PRId64 ") already replaced\n",
+				             FlipLogMs(), index, flip_arg);
+			}
+			return false;
+		}
+		r.overtakes = true;
 	}
 	pending.push_back(r);
 	request_id = r.id;
@@ -1864,6 +1884,11 @@ bool FlipQueue::TakeEopFlip(uint32_t ctx, uint64_t& request_id) {
 		if (request != queue->end()) {
 			request->eop_order = ++m_eop_order;
 			request_id         = request->id;
+			if (queue == &m_requests && FrameGenFlips()) {
+				request->cfg->fg_rendered_time  = LibKernel::KernelGetProcessTime();
+				request->cfg->fg_rendered_index = request->index;
+				request->cfg->fg_rendered_arg   = request->flip_arg;
+			}
 			// The release wrote 1 into the label before its interrupt; a Flip that took the buffer off the screen in
 			// between saw no EOP order yet and cleared it. With the order given, Flip leaves the label alone.
 			if (queue == &m_requests && request->index >= 0 && request->index < VIDEO_OUT_BUFFER_NUM_MAX) {
@@ -1885,7 +1910,8 @@ bool FlipQueue::TakeEopFlip(uint32_t ctx, uint64_t& request_id) {
 bool FlipQueue::OlderPendingOnPort(const Request& r) const {
 	auto older = [&r](const Request& o) {
 		return o.cfg == r.cfg && o.group != r.group &&
-		       ((o.id < r.id && !(r.overtakes && o.source == FlipRequestSource::GpuEop)) || (o.overtakes && r.source == FlipRequestSource::GpuEop));
+		       ((o.id < r.id && !(r.overtakes && o.source == FlipRequestSource::GpuEop && o.id > r.base_id)) ||
+		        (o.overtakes && r.source == FlipRequestSource::GpuEop && r.id > o.base_id));
 	};
 	return std::any_of(m_requests.begin(), m_requests.end(), older) ||
 	       std::any_of(m_cpu_requests.begin(), m_cpu_requests.end(), older);
@@ -2002,7 +2028,7 @@ bool FlipQueue::Flip(bool vrr, double now) {
 				due &= r.cfg->vblank_status.count - r.cfg->fg_real_vblank >= 2;
 			}
 		}
-		if (r.overtakes && r.cfg->flip_status.count != r.shown_at_reserve) {
+		if (r.overtakes && r.cfg->current_flip_id != r.base_id) {
 			stale = r.frame; // a real frame went first: the generated one would show out of order
 			continue;
 		}
@@ -2108,7 +2134,8 @@ bool FlipQueue::Flip(bool vrr, double now) {
 bool FlipQueue::OlderUnsentOnPort(const Request& r) const {
 	auto older = [&r](const Request& o) {
 		return o.cfg == r.cfg &&
-		       ((o.id < r.id && !(r.overtakes && o.source == FlipRequestSource::GpuEop)) || (o.overtakes && r.source == FlipRequestSource::GpuEop)) &&
+		       ((o.id < r.id && !(r.overtakes && o.source == FlipRequestSource::GpuEop && o.id > r.base_id)) ||
+		        (o.overtakes && r.source == FlipRequestSource::GpuEop && r.id > o.base_id)) &&
 		       (!o.direct || o.state == RequestState::Ready);
 	};
 	return std::any_of(m_requests.begin(), m_requests.end(), older) ||
@@ -2559,6 +2586,12 @@ void FlipQueue::GetFlipStatus(VideoOutConfig& cfg, VideoOutFlipStatus& out) {
 		out.reserved2 = static_cast<uint32_t>(std::count_if(m_requests.begin(), m_requests.end(), [&cfg](const auto& r) {
 			return r.cfg == &cfg && r.source == FlipRequestSource::GpuEop;
 		}));
+		// The newest rendered frame, so the runtime generates from it without waiting for the screen.
+		if (cfg.fg_rendered_time != 0) {
+			out.reserved3[0] = cfg.fg_rendered_time;
+			out.reserved3[1] = static_cast<uint64_t>(cfg.fg_rendered_index);
+			out.reserved3[2] = static_cast<uint64_t>(cfg.fg_rendered_arg);
+		}
 	}
 }
 
