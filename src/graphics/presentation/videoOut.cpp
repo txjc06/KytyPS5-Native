@@ -283,10 +283,18 @@ public:
 	~FlipQueue();
 	KYTY_CLASS_NO_COPY(FlipQueue);
 
+	struct InlineFgFlip {
+		VideoOutConfig* cfg      = nullptr;
+		int             fg_index = -1;
+		int64_t         flip_arg = 0;
+		uint64_t        base_id  = 0;
+	};
+
 	// `capacity`: the port's pending flips allowed, VIDEO_OUT_FLIP_QUEUE_CAPACITY or the submit depth.
 	bool Reserve(VideoOutConfig& cfg, int index, int flip_mode, int64_t flip_arg, FlipRequestSource source,
-	             uint64_t& request_id, size_t capacity = VIDEO_OUT_FLIP_QUEUE_CAPACITY);
+	             uint64_t& request_id, size_t capacity = VIDEO_OUT_FLIP_QUEUE_CAPACITY, uint64_t explicit_base_id = 0);
 	void Cancel(VideoOutConfig& cfg);
+	void CancelUnsubmittedCpu(VideoOutConfig& cfg, uint64_t request_id);
 	void Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer);
 	void Complete(uint64_t request_id);
 	// `on_gpu_thread`: the caller is the GPU thread, which alone moves CPU flips into m_requests, so
@@ -300,7 +308,7 @@ public:
 	bool     IsSafeForRendering(VideoOutConfig& cfg, int index, uint64_t before, uint64_t eop_mark);
 	// The reserved, not yet submitted EOP flip whose interrupt context is `ctx`; it then gets the
 	// next end-of-pipe order, so a repeated interrupt does not prepare it twice.
-	bool TakeEopFlip(uint32_t ctx, uint64_t& request_id);
+	bool TakeEopFlip(uint32_t ctx, uint64_t& request_id, InlineFgFlip* fg_out = nullptr);
 	void DropEopOrder(uint64_t request_id);
 	uint64_t NextRequestId() {
 		Common::LockGuard lock(m_mutex);
@@ -1471,12 +1479,25 @@ bool InlineFgEnabled() {
 	return on;
 }
 
+bool HostInlineFgFlipEnabled() {
+	static const bool on = [] {
+		if (!InlineFgEnabled()) {
+			return false;
+		}
+		const char* v = std::getenv("KYTY_FG_HOST_FLIP");
+		return v == nullptr || v[0] != '0';
+	}();
+	return on;
+}
+
 struct FgPacingStats {
 	std::atomic<uint64_t> inline_sched {0};
 	std::atomic<uint64_t> inline_skip_seq {0};
 	std::atomic<uint64_t> inline_cut {0};
 	std::atomic<uint64_t> eop_done {0};
 	std::atomic<uint64_t> eop_miss {0};
+	std::atomic<uint64_t> host_fg_ok {0};
+	std::atomic<uint64_t> host_fg_fail {0};
 	std::atomic<uint64_t> cpu_reserved {0};
 	std::atomic<uint64_t> cpu_refused {0};
 	std::atomic<uint64_t> cpu_dropped {0};
@@ -1493,6 +1514,26 @@ struct FgPacingStats {
 };
 FgPacingStats g_fg_stats;
 
+void LogFgSummary(const char* tag) {
+	if (!FrameGenFlips() || g_fg_stats.shown_real.load(std::memory_order_relaxed) == 0) {
+		return;
+	}
+	std::fprintf(
+	    stderr,
+	    "frame gen %s: shown real=%" PRIu64 " gen=%" PRIu64 " (all_gaps 1v=%" PRIu64 " 2v=%" PRIu64 " 3v+=%" PRIu64
+	    "; real_gaps 1v=%" PRIu64 " 2v=%" PRIu64 " 3v+=%" PRIu64 ") inline(sched=%" PRIu64 " eop=%" PRIu64 " miss=%" PRIu64
+	    " skip_seq=%" PRIu64 " cut=%" PRIu64 ") flips(host=%" PRIu64 "/%" PRIu64 " cpu=%" PRIu64 " refused=%" PRIu64 " dropped=%" PRIu64 ")\n",
+	    tag, g_fg_stats.shown_real.load(std::memory_order_relaxed), g_fg_stats.shown_gen.load(std::memory_order_relaxed),
+	    g_fg_stats.all_gap1.load(std::memory_order_relaxed), g_fg_stats.all_gap2.load(std::memory_order_relaxed),
+	    g_fg_stats.all_gap3p.load(std::memory_order_relaxed), g_fg_stats.real_gap1.load(std::memory_order_relaxed),
+	    g_fg_stats.real_gap2.load(std::memory_order_relaxed), g_fg_stats.real_gap3p.load(std::memory_order_relaxed),
+	    g_fg_stats.inline_sched.load(std::memory_order_relaxed), g_fg_stats.eop_done.load(std::memory_order_relaxed),
+	    g_fg_stats.eop_miss.load(std::memory_order_relaxed), g_fg_stats.inline_skip_seq.load(std::memory_order_relaxed),
+	    g_fg_stats.inline_cut.load(std::memory_order_relaxed), g_fg_stats.host_fg_ok.load(std::memory_order_relaxed),
+	    g_fg_stats.host_fg_fail.load(std::memory_order_relaxed), g_fg_stats.cpu_reserved.load(std::memory_order_relaxed),
+	    g_fg_stats.cpu_refused.load(std::memory_order_relaxed), g_fg_stats.cpu_dropped.load(std::memory_order_relaxed));
+}
+
 bool InlineFgActive() {
 	if (!InlineFgEnabled()) {
 		return false;
@@ -1508,7 +1549,7 @@ bool InlineFgActive() {
 	return __atomic_load_n(reinterpret_cast<const uint32_t*>(fg_buf_va + kFgInlineOffset), __ATOMIC_ACQUIRE) != 0u;
 }
 
-void MarkInlineFgReady() {
+void MarkInlineFgReady(bool host_dispatch) {
 	const uint64_t ctx_va = Loader::FrameGen::ContextVa();
 	if (ctx_va == 0) {
 		return;
@@ -1517,9 +1558,11 @@ void MarkInlineFgReady() {
 	if (fg_buf_va == 0) {
 		return;
 	}
-	auto* flag = reinterpret_cast<uint32_t*>(fg_buf_va + kFgInlineOffset);
-	if (__atomic_load_n(flag, __ATOMIC_RELAXED) == 1u) {
-		__atomic_store_n(flag, 2u, __ATOMIC_RELEASE);
+	auto*          flag   = reinterpret_cast<uint32_t*>(fg_buf_va + kFgInlineOffset);
+	const uint32_t target = host_dispatch ? 3u : 2u;
+	const uint32_t cur    = __atomic_load_n(flag, __ATOMIC_RELAXED);
+	if (cur >= 1u && cur < target) {
+		__atomic_store_n(flag, target, __ATOMIC_RELEASE);
 	}
 }
 
@@ -1697,21 +1740,21 @@ void TryScheduleInlineFg(VideoOutConfig& port, int index, uint32_t ctx) {
 	dt[33] = vel_h;
 	dt[34] = vel_ok;
 	dt[35] = width - 1u;
-	// +0x90: max_y, hud_tl_x, hud_tl_y, hud_tr_x
+	// +0x90: max_y, hud_tl_x, hud_tl_y, hud_tr_x (tight TL bar only; corners handled by bilinear temporal guard)
 	dt[36] = height - 1u;
-	dt[37] = (width * 1040u) / 3840u;
-	dt[38] = (height * 240u) / 2160u;
-	dt[39] = (width * 2760u) / 3840u;
+	dt[37] = (width * 440u) / 3840u;
+	dt[38] = (height * 140u) / 2160u;
+	dt[39] = width;
 	// +0xa0: IEEE-754 bits of 1/out_w, 1/out_h, 0.5*out_w, 0.5*out_h
 	dt[40] = std::bit_cast<uint32_t>(1.0f / static_cast<float>(width));
 	dt[41] = std::bit_cast<uint32_t>(1.0f / static_cast<float>(height));
 	dt[42] = std::bit_cast<uint32_t>(0.5f * static_cast<float>(width));
 	dt[43] = std::bit_cast<uint32_t>(0.5f * static_cast<float>(height));
-	// +0xb0: hud_tr_y, hud_mm_x, hud_mm_y, hud_br_x
-	dt[44] = (height * 280u) / 2160u;
-	dt[45] = (width * 880u) / 3840u;
-	dt[46] = (height * 1520u) / 2160u;
-	dt[47] = (width * 2920u) / 3840u;
+	// +0xb0: hud_tr_y, hud_mm_x, hud_mm_y, hud_br_x (disabled: bilinear temporal guard locks HUD without freezing road)
+	dt[44] = 0u;
+	dt[45] = 0u;
+	dt[46] = height;
+	dt[47] = width;
 	// +0xc0: depth T# + +0xe0..+0x10c: static camera reprojection S (4x3)
 	uint32_t dep_ok = 0u;
 	if (vel_ok != 0u && h.dep_td[0] != 0u && width == h.out_w && height == h.out_h) {
@@ -1744,11 +1787,11 @@ void TryScheduleInlineFg(VideoOutConfig& port, int index, uint32_t ctx) {
 	dt[69] = 0x00000000u;
 	dt[70] = 0x00500000u;
 	dt[71] = 0x00000000u;
-	// +0x120: hud_br_y, hud_bc_x0, hud_bc_x1, hud_bc_y
-	dt[72] = (height * 1520u) / 2160u;
-	dt[73] = (width * 1040u) / 3840u;
-	dt[74] = (width * 2800u) / 3840u;
-	dt[75] = (height * 1900u) / 2160u;
+	// +0x120: hud_br_y, hud_bc_x0, hud_bc_x1, hud_bc_y (tight bottom-center PerfHUD strip)
+	dt[72] = height;
+	dt[73] = (width * 1540u) / 3840u;
+	dt[74] = (width * 2300u) / 3840u;
+	dt[75] = (height * 2020u) / 2160u;
 	// +0x130: ret_x0, ret_y0, 0, 0
 	dt[76] = (width >> 1u) - 24u;
 	dt[77] = (height >> 1u) - 24u;
@@ -1784,15 +1827,15 @@ void TryScheduleInlineFg(VideoOutConfig& port, int index, uint32_t ctx) {
 
 	static std::atomic<bool> s_logged {false};
 	if (!s_logged.exchange(true, std::memory_order_relaxed)) {
-		std::fprintf(stderr, "frame gen: inline gfx-ring dispatch active (%ux%u, fmt 0x%x, out %s)\n", width, height, img_fmt,
-		             fg_plain != 0 ? "plain" : "direct");
+		std::fprintf(stderr, "frame gen: inline gfx-ring dispatch active (%ux%u, fmt 0x%x, out %s, %s)\n", width, height, img_fmt,
+		             fg_plain != 0 ? "plain" : "direct", HostInlineFgFlipEnabled() ? "host-flip" : "guest-poll");
 	}
 }
 
 } // namespace
 
 bool FlipQueue::Reserve(VideoOutConfig& cfg, int index, int flip_mode, int64_t flip_arg, FlipRequestSource source,
-                        uint64_t& request_id, size_t capacity) {
+                        uint64_t& request_id, size_t capacity, uint64_t explicit_base_id) {
 	Common::LockGuard lock(m_mutex);
 
 	// A newer slave request replaces the one not yet captured by a master flip.
@@ -1849,13 +1892,23 @@ bool FlipQueue::Reserve(VideoOutConfig& cfg, int index, int flip_mode, int64_t f
 	// flips, which wait for it. A base already gone from the screen refuses it (the runtime counts a skip); one shown
 	// over it all the same drops it (Flip).
 	if (source == FlipRequestSource::Cpu && FrameGenFlips()) {
-		for (const auto& o: m_requests) {
-			if (o.cfg == &cfg && o.source == FlipRequestSource::GpuEop && o.flip_arg == flip_arg) {
-				r.base_id = o.id;
+		if (explicit_base_id != 0) {
+			const bool still_pending = std::any_of(m_requests.begin(), m_requests.end(), [&](const auto& o) {
+				return o.cfg == &cfg && o.source == FlipRequestSource::GpuEop && o.id == explicit_base_id;
+			});
+			if (still_pending ||
+			    (cfg.current_flip_source == FlipRequestSource::GpuEop && cfg.current_flip_id == explicit_base_id)) {
+				r.base_id = explicit_base_id;
 			}
-		}
-		if (r.base_id == 0 && cfg.current_flip_source == FlipRequestSource::GpuEop && cfg.flip_status.flipArg == flip_arg) {
-			r.base_id = cfg.current_flip_id;
+		} else {
+			for (const auto& o: m_requests) {
+				if (o.cfg == &cfg && o.source == FlipRequestSource::GpuEop && o.flip_arg == flip_arg) {
+					r.base_id = o.id;
+				}
+			}
+			if (r.base_id == 0 && cfg.current_flip_source == FlipRequestSource::GpuEop && cfg.flip_status.flipArg == flip_arg) {
+				r.base_id = cfg.current_flip_id;
+			}
 		}
 		if (r.base_id == 0) {
 			g_fg_stats.cpu_refused.fetch_add(1, std::memory_order_relaxed);
@@ -1888,21 +1941,7 @@ bool FlipQueue::Reserve(VideoOutConfig& cfg, int index, int flip_mode, int64_t f
 }
 
 FlipQueue::~FlipQueue() {
-	if (FrameGenFlips() && g_fg_stats.shown_real.load(std::memory_order_relaxed) > 0) {
-		std::fprintf(
-		    stderr,
-		    "frame gen summary: shown real=%" PRIu64 " gen=%" PRIu64 " (all_gaps 1v=%" PRIu64 " 2v=%" PRIu64 " 3v+=%" PRIu64
-		    "; real_gaps 1v=%" PRIu64 " 2v=%" PRIu64 " 3v+=%" PRIu64 ") inline(sched=%" PRIu64 " eop=%" PRIu64 " miss=%" PRIu64
-		    " skip_seq=%" PRIu64 " cut=%" PRIu64 ") flips(cpu=%" PRIu64 " refused=%" PRIu64 " dropped=%" PRIu64 ")\n",
-		    g_fg_stats.shown_real.load(std::memory_order_relaxed), g_fg_stats.shown_gen.load(std::memory_order_relaxed),
-		    g_fg_stats.all_gap1.load(std::memory_order_relaxed), g_fg_stats.all_gap2.load(std::memory_order_relaxed),
-		    g_fg_stats.all_gap3p.load(std::memory_order_relaxed), g_fg_stats.real_gap1.load(std::memory_order_relaxed),
-		    g_fg_stats.real_gap2.load(std::memory_order_relaxed), g_fg_stats.real_gap3p.load(std::memory_order_relaxed),
-		    g_fg_stats.inline_sched.load(std::memory_order_relaxed), g_fg_stats.eop_done.load(std::memory_order_relaxed),
-		    g_fg_stats.eop_miss.load(std::memory_order_relaxed), g_fg_stats.inline_skip_seq.load(std::memory_order_relaxed),
-		    g_fg_stats.inline_cut.load(std::memory_order_relaxed), g_fg_stats.cpu_reserved.load(std::memory_order_relaxed),
-		    g_fg_stats.cpu_refused.load(std::memory_order_relaxed), g_fg_stats.cpu_dropped.load(std::memory_order_relaxed));
-	}
+	LogFgSummary("summary");
 	for (auto* queue: {&m_requests, &m_cpu_requests, &m_cancelled_requests}) {
 		for (auto& request: *queue) {
 			if (request.frame != nullptr) {
@@ -1953,6 +1992,22 @@ void FlipQueue::Cancel(VideoOutConfig& cfg) {
 	cfg.flip_status.gcQueueNum     = 0;
 	cfg.direct_last_target         = 0;
 	cfg.last_shown_direct          = false;
+}
+
+void FlipQueue::CancelUnsubmittedCpu(VideoOutConfig& cfg, uint64_t request_id) {
+	Common::LockGuard cfg_lock(cfg.mutex);
+	Common::LockGuard lock(m_mutex);
+	const auto        it = std::find_if(m_cpu_requests.begin(), m_cpu_requests.end(),
+	                                    [request_id](const auto& r) { return r.id == request_id; });
+	if (it == m_cpu_requests.end()) {
+		return;
+	}
+	m_cpu_requests.erase(it);
+	if (cfg.flip_status.flipPendingNum > 0) {
+		cfg.flip_status.flipPendingNum--;
+	}
+	SignalDoneLocked();
+	m_submit_slot_cond_var.SignalAll();
 }
 
 void FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
@@ -2240,7 +2295,7 @@ void FlipQueue::DropEopOrder(uint64_t request_id) {
 	}
 }
 
-bool FlipQueue::TakeEopFlip(uint32_t ctx, uint64_t& request_id) {
+bool FlipQueue::TakeEopFlip(uint32_t ctx, uint64_t& request_id, InlineFgFlip* fg_out) {
 	if ((ctx & 0x0fffff00u) != VIDEO_OUT_EOP_FLIP_CONTEXT) {
 		return false;
 	}
@@ -2262,12 +2317,19 @@ bool FlipQueue::TakeEopFlip(uint32_t ctx, uint64_t& request_id) {
 				} else if (InlineFgActive()) {
 					g_fg_stats.eop_miss.fetch_add(1, std::memory_order_relaxed);
 				}
-				if (!InlineFgActive() || inline_done) {
+				if (inline_done && HostInlineFgFlipEnabled() && fg_out != nullptr &&
+				    (request->index == 0 || request->index == 1)) {
+					MarkInlineFgReady(true);
+					fg_out->cfg      = request->cfg;
+					fg_out->fg_index = 2 + (request->index & 1);
+					fg_out->flip_arg = request->flip_arg;
+					fg_out->base_id  = request->id;
+				} else if (!InlineFgActive() || inline_done) {
 					request->cfg->fg_rendered_time  = LibKernel::KernelGetProcessTime();
 					request->cfg->fg_rendered_index = request->index;
 					request->cfg->fg_rendered_arg   = request->flip_arg;
 					if (inline_done) {
-						MarkInlineFgReady();
+						MarkInlineFgReady(false);
 					}
 				}
 			}
@@ -2478,7 +2540,7 @@ bool FlipQueue::Flip(bool vrr, double now) {
 			if (r.index >= 2) {
 				g_fg_stats.shown_gen.fetch_add(1, std::memory_order_relaxed);
 			} else {
-				g_fg_stats.shown_real.fetch_add(1, std::memory_order_relaxed);
+				const uint64_t real_n = g_fg_stats.shown_real.fetch_add(1, std::memory_order_relaxed) + 1;
 				if (g_fg_stats.last_real_vblank != 0 && vb >= g_fg_stats.last_real_vblank) {
 					const uint64_t g = vb - g_fg_stats.last_real_vblank;
 					if (g <= 1) {
@@ -2490,6 +2552,9 @@ bool FlipQueue::Flip(bool vrr, double now) {
 					}
 				}
 				g_fg_stats.last_real_vblank = vb;
+				if (real_n % 600 == 0) {
+					LogFgSummary("pacing");
+				}
 			}
 		}
 		if (vrr) {
@@ -3720,18 +3785,47 @@ int VideoOutDriver::GetBufferLabelAddress(int handle, uint64_t** labels) {
 // tracker point's flip is (GuestGpu::SubmitEopFlip). An interrupt that arrives while the GPU shuts
 // down is dropped: the request goes back to holding nothing (no EOP order), and VideoOutShutdown discards it.
 bool VideoOutDriver::EopFlip(uint32_t ctx) {
-	uint64_t request_id = 0;
-	if (!m_impl->GetFlipQueue().TakeEopFlip(ctx, request_id)) {
+	uint64_t                request_id = 0;
+	FlipQueue::InlineFgFlip inline_fg {};
+	if (!m_impl->GetFlipQueue().TakeEopFlip(ctx, request_id, &inline_fg)) {
 		return false;
 	}
 	// As the PS5 kernel does from this interrupt: a direct buffer is queued to the display here, with
 	// no GPU work and no hop to the GPU thread.
-	if (m_impl->GetFlipQueue().TryDirect(request_id, false)) {
-		return true;
+	if (!m_impl->GetFlipQueue().TryDirect(request_id, false)) {
+		if (!m_impl->Renderer().GetGpu().SubmitEopFlipRequest(request_id)) {
+			m_impl->GetFlipQueue().DropEopOrder(request_id);
+			return false;
+		}
 	}
-	if (!m_impl->Renderer().GetGpu().SubmitEopFlipRequest(request_id)) {
-		m_impl->GetFlipQueue().DropEopOrder(request_id);
-		return false;
+	// Inline GFX-ring FG: fg_blend.s already rendered plain[2+(idx&1)] before this EOP interrupt.
+	// Reserve and queue the generated flip immediately behind its real base frame at the front of the
+	// GPU thread queue (zero guest polling delay, zero st[9..11] overwrite races, zero DCB blocking).
+	if (inline_fg.cfg != nullptr) {
+		uint64_t fg_request_id = 0;
+		bool     reserved      = false;
+		{
+			Common::LockGuard cfg_lock(inline_fg.cfg->mutex);
+			if (inline_fg.cfg->opened && inline_fg.cfg->bus == VIDEO_OUT_BUS_TYPE_MAIN &&
+			    inline_fg.cfg->master == nullptr && inline_fg.cfg->slave_count == 0 &&
+			    inline_fg.fg_index >= 2 && inline_fg.fg_index < VIDEO_OUT_BUFFER_NUM_MAX &&
+			    inline_fg.cfg->buffers[inline_fg.fg_index].Occupied()) {
+				reserved = m_impl->GetFlipQueue().Reserve(*inline_fg.cfg, inline_fg.fg_index, VIDEO_OUT_FLIP_MODE_VSYNC,
+				                                          inline_fg.flip_arg, FlipRequestSource::Cpu, fg_request_id,
+				                                          VIDEO_OUT_FLIP_QUEUE_CAPACITY, inline_fg.base_id);
+			}
+		}
+		if (reserved) {
+			if (m_impl->GetFlipQueue().TryDirect(fg_request_id, false) ||
+			    m_impl->Renderer().GetGpu().SubmitEopFlipRequest(fg_request_id)) {
+				g_fg_stats.host_fg_ok.fetch_add(1, std::memory_order_relaxed);
+			} else {
+				m_impl->GetFlipQueue().CancelUnsubmittedCpu(*inline_fg.cfg, fg_request_id);
+				g_fg_stats.host_fg_fail.fetch_add(1, std::memory_order_relaxed);
+			}
+		} else {
+			g_fg_stats.host_fg_fail.fetch_add(1, std::memory_order_relaxed);
+		}
 	}
 	return true;
 }

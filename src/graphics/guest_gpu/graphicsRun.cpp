@@ -186,8 +186,9 @@ bool GuestGpu::SubmitEopFlipRequest(uint64_t request_id) {
 }
 
 void GuestGpu::InsertAfterEopFlips(std::deque<Submission>& queue, Submission&& submission) {
-	const auto position = std::find_if(queue.begin(), queue.end(),
-	                                   [](const Submission& s) { return s.type != SubmissionType::EopFlip; });
+	const auto position = std::find_if(queue.begin(), queue.end(), [](const Submission& s) {
+		return s.type != SubmissionType::EopFlip && s.type != SubmissionType::FlipPreparation;
+	});
 	queue.insert(position, std::move(submission));
 }
 
@@ -196,6 +197,14 @@ void GuestGpu::SubmitFlipPreparation(uint64_t request_id) {
 	submission.type            = SubmissionType::FlipPreparation;
 	submission.queue_id        = 0;
 	submission.flip_request_id = request_id;
+	if (NativeGpu::PrimaryRendering()) {
+		Common::LockGuard lock(m_queue_mutex);
+		EXIT_IF(!m_accepting);
+		InsertAfterEopFlips(m_queues[0], std::move(submission));
+		m_submission_count++;
+		m_work_available.Signal();
+		return;
+	}
 	Enqueue(std::move(submission));
 }
 
@@ -649,9 +658,10 @@ bool GuestGpu::Process(Submission& submission) {
 	const bool first_slice = !submission.started;
 	auto&      cp          = GetProcessor(submission.queue_id);
 
-	// An end-of-pipe flip can go in front of a continuation that has started: it leaves the
-	// processor's state alone.
-	if (first_slice && submission.type != SubmissionType::EopFlip) {
+	// An end-of-pipe or CPU flip (or host task) can go in front of a continuation that has started:
+	// it leaves the processor's state alone.
+	if (first_slice && submission.type != SubmissionType::EopFlip &&
+	    submission.type != SubmissionType::FlipPreparation && submission.type != SubmissionType::HostTask) {
 		submission.started = true;
 		cp.SetFlipWatermark(submission.flip_watermark);
 	}

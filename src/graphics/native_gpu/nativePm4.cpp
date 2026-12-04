@@ -5513,8 +5513,9 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 		};
 		// Ensure full unthrottled CU dispatch for both passes: the title's last gfx compute pass
 		// may have restricted COMPUTE_RESOURCE_LIMITS or COMPUTE_STATIC_THREAD_MGMT_SE0..3.
-		set(0x215u, {0u, PatchSh(0x216u, 0xffffffffu), PatchSh(0x217u, 0xffffffffu), 0u, PatchSh(0x219u, 0xffffffffu),
-		             PatchSh(0x21Au, 0xffffffffu)});
+		// Leave COMPUTE_TMPRING_SIZE (0x218) untouched: neither pass uses scratch memory.
+		set(0x215u, {0u, PatchSh(0x216u, 0xffffffffu), PatchSh(0x217u, 0xffffffffu)});
+		set(0x219u, {PatchSh(0x219u, 0xffffffffu), PatchSh(0x21Au, 0xffffffffu)});
 		set(0x20Cu, {static_cast<uint32_t>(m_display_copy_shader >> 8u), static_cast<uint32_t>(m_display_copy_shader >> 40u)}); // PGM_LO/HI
 		// RSRC1: 8 VGPRs, 32 SGPRs, denorms, DX10_CLAMP, MEM_ORDERED. RSRC2: four user SGPRs (the descriptors, the
 		// source's DCC dwords), then the group's x and y; the thread's x and y in v0 and v1.
@@ -5548,7 +5549,7 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 		}
 		// The title's compute registers again, those it has written.
 		for (const uint32_t off:
-		     {0x20Cu, 0x20Du, 0x212u, 0x213u, 0x215u, 0x216u, 0x217u, 0x218u, 0x219u, 0x21Au, 0x228u,
+		     {0x20Cu, 0x20Du, 0x212u, 0x213u, 0x215u, 0x216u, 0x217u, 0x219u, 0x21Au, 0x228u,
 		      0x204u, 0x205u, 0x206u, 0x207u, 0x208u, 0x209u, 0x240u, 0x241u, 0x242u, 0x243u}) {
 			if (sh.count(off) != 0) {
 				EmitSet(body, IT_SET_SH_REG, off, PatchSh(off, reg(sh, off)), true);

@@ -7413,6 +7413,107 @@ void TestCpShadowSlicedStream() {
 	Check(cp.shadow == 0u && cp.loads == loads_before, "uncontended back-to-back slice skips all LOAD_*_REGs in hardware");
 }
 
+// Inline FG inside emit_display_copy: unthrottles COMPUTE_RESOURCE_LIMITS (0x215) and
+// COMPUTE_STATIC_THREAD_MGMT_SE0..3 (0x216/0x217/0x219/0x21A) without clobbering
+// COMPUTE_TMPRING_SIZE (0x218), emits DB_META flush (0x2c) + CS_PARTIAL_FLUSH + ACQUIRE_MEM,
+// restores title compute registers, and passes strict IB validation.
+void TestDisplayCopyInlineFgKeepsTmpRing() {
+	constexpr uint64_t kCode   = 0x400003fed000ull;
+	constexpr uint64_t kTable  = 0x400003fed100ull;
+	constexpr uint64_t kLabel  = 0x7000001000ull;
+	constexpr uint64_t kFgLbl  = 0x7000001010ull;
+	constexpr uint64_t kSource = 0x2100800000ull;
+	constexpr uint64_t kPlain  = 0x2200000000ull;
+	constexpr uint32_t kCtx    = 0x08000009u;
+	const auto copies = [](Pm4Translator::DisplayCopy* out, size_t max) -> size_t {
+		Check(max >= 1, "display copy slot");
+		Pm4Translator::DisplayCopy c;
+		c.label  = kLabel;
+		c.source = kSource;
+		c.size   = 32ull << 20u;
+		c.plain  = kPlain;
+		c.table  = kTable;
+		c.width  = 3840;
+		c.height = 2160;
+		out[0]   = c;
+		return 1;
+	};
+	const auto flip_source = [](uint32_t ctx) -> uint64_t { return ctx == kCtx ? kLabel : 0; };
+	const auto fg_pass     = [](uint32_t ctx, Pm4Translator::FgPass* out) -> bool {
+        if (ctx != kCtx) {
+            return false;
+        }
+        out->shader_va  = 0x201fe3000ull;
+        out->desc_va    = 0x201fe4000ull;
+        out->out_va     = 0x2081e0000ull;
+        out->prev_va    = 0x2061f0000ull;
+        out->out_size   = 32ull << 20u;
+        out->scratch_va = 0x201fe0000ull;
+        out->vel_va     = 0xfbb8240000ull;
+        out->depth_va   = 0x105dd80000ull;
+        out->fg_label   = kFgLbl;
+        out->width      = 3840;
+        out->height     = 2160;
+        out->rsrc1      = 0xc02c0307u;
+        out->rsrc2      = 0x00000984u;
+        return true;
+    };
+
+	Pm4Translator t;
+	TestOracle    o;
+	t.SetNativeLabels(&o, kTrackerVa);
+	t.SetFenceAddress(0x2000001000ull);
+	t.SetPreambleFromStart(true);
+	t.SetDisplayCopies(kCode, copies, nullptr, flip_source, fg_pass);
+
+	std::vector<uint32_t> dcb;
+	// Title sets COMPUTE_RESOURCE_LIMITS=0x11 and COMPUTE_TMPRING_SIZE=0x00100020 before flipping.
+	Append(dcb, IT_SET_SH_REG, {0x215u, 0x11u}, true);
+	Append(dcb, IT_SET_SH_REG, {0x218u, 0x00100020u}, true);
+	Append(dcb, 0x49u,
+	       {0x06200504u, 0x02010000u | (1u << 30u), static_cast<uint32_t>(kLabel), static_cast<uint32_t>(kLabel >> 32u), 1u, 0u, kCtx},
+	       false);
+
+	auto r = t.Translate(dcb);
+	Check(r.ok && r.stats.display_copies == 1 && r.fg_passes.size() == 1 && r.fg_passes[0].first == kCtx &&
+	          r.fg_passes[0].second == kFgLbl,
+	      "inline FG pass emitted and recorded");
+	Check(ValidateNativeIb(r.ib, false, nullptr, NativeIbKind::Gfx), "inline FG IB passes gfx validation");
+
+	const auto pkts = Decode(r.ib);
+	int        dispatches    = 0;
+	int        writes_0x218  = 0;
+	int        db_meta_flush = 0;
+	int        acquires      = 0;
+	uint32_t   last_0x215    = 0;
+	uint32_t   last_0x218    = 0;
+	for (const auto& p: pkts) {
+		if (p.op == IT_DISPATCH_DIRECT) {
+			dispatches++;
+		} else if (p.op == IT_EVENT_WRITE && !p.body.empty() && (p.body[0] & 0x3fu) == 0x2cu) {
+			db_meta_flush++;
+		} else if (p.op == IT_ACQUIRE_MEM) {
+			acquires++;
+		} else if (p.op == IT_SET_SH_REG && p.body.size() >= 2) {
+			const uint32_t base = p.body[0];
+			for (size_t i = 1; i < p.body.size(); i++) {
+				const uint32_t reg = base + static_cast<uint32_t>(i - 1);
+				if (reg == 0x215u) {
+					last_0x215 = p.body[i];
+				} else if (reg == 0x218u) {
+					writes_0x218++;
+					last_0x218 = p.body[i];
+				}
+			}
+		}
+	}
+	Check(dispatches == 2, "both displayCopy and inline fg_blend dispatches emitted");
+	Check(db_meta_flush == 1 && acquires == 1, "DB_META flush before barrier and ACQUIRE_MEM between passes");
+	Check(writes_0x218 == 1 && last_0x218 == 0x00100020u,
+	      "emit_display_copy never clobbers or rewrites COMPUTE_TMPRING_SIZE (0x218)");
+	Check(last_0x215 == 0x11u, "COMPUTE_RESOURCE_LIMITS (0x215) restored to title value");
+}
+
 int main() {
 	// The cases count the packets a DCB turns into; the preamble's start values (PIXEL_PIPE_STAT_CONTROL,
 	// the CP draw state) are board settings with their own switches, left out here.
@@ -7541,6 +7642,7 @@ int main() {
 	TestSplitDcbChunks();
 	TestBeforeRewindWaitHook();
 	TestCpShadowSlicedStream();
+	TestDisplayCopyInlineFgKeepsTmpRing();
 	std::puts("NativeGpuPm4TranslatorTests: all passed");
 	return 0;
 }
