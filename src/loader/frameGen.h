@@ -1,6 +1,8 @@
 #ifndef LOADER_FRAMEGEN_H_
 #define LOADER_FRAMEGEN_H_
 
+#include <cstdint>
+
 namespace Loader {
 
 struct Program;
@@ -14,6 +16,9 @@ namespace FrameGen {
 // before it runs. Returns false only when the variable is set and the install failed; true when off
 // or not this title.
 bool InstallIfRequested(Program* program, const SymbolDatabase* symbols);
+
+// Guest VA of struct fg_rt_ctx once InstallIfRequested installed the runtime; 0 otherwise.
+uint64_t ContextVa();
 
 } // namespace FrameGen
 

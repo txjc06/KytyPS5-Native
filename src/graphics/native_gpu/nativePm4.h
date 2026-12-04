@@ -88,6 +88,40 @@ public:
 		}
 		return Add(off);
 	}
+	// Branchless inline dense writers (avoid out-of-line Add() on first write).
+	void SetDense(uint32_t off, uint32_t value) {
+		const uint64_t bit  = 1ull << (off % 64u);
+		uint64_t&      word = m_present[off / 64u];
+		m_count += (word & bit) == 0 ? 1u : 0u;
+		word |= bit;
+		m_values[off] = value;
+	}
+	bool SetDenseChanged(uint32_t off, uint32_t value) {
+		const uint64_t bit  = 1ull << (off % 64u);
+		uint64_t&      word = m_present[off / 64u];
+		const bool     had  = (word & bit) != 0;
+		const uint32_t prev = had ? m_values[off] : 0u;
+		m_count += had ? 0u : 1u;
+		word |= bit;
+		m_values[off] = value;
+		return prev != value;
+	}
+	void Set(uint32_t off, uint32_t value) {
+		if (off < kDense) {
+			SetDense(off, value);
+		} else {
+			(*this)[off] = value;
+		}
+	}
+	bool SetChanged(uint32_t off, uint32_t value) {
+		if (off < kDense) {
+			return SetDenseChanged(off, value);
+		}
+		uint32_t&  slot    = (*this)[off];
+		const bool changed = slot != value;
+		slot               = value;
+		return changed;
+	}
 	// nullptr when the register was never written.
 	[[nodiscard]] const uint32_t* Find(uint32_t off) const {
 		if (off >= kDense) {
@@ -911,6 +945,8 @@ struct Pm4TranslateResult {
 	std::vector<FindHit>          find_hits;      // references into the SetFindRange range
 	std::vector<LodBankScan>      lod_scans;      // SetLodBankScan: one per GET_LOD_STATS packet
 	std::vector<uint32_t>         display_copies; // SetDisplayCopies: the flips (their interrupt contexts) with a copy pass
+	// Inline frame-generation passes emitted inside emit_display_copy: (flip ctx, fg output buffer's flip label or 0).
+	std::vector<std::pair<uint32_t, uint64_t>> fg_passes;
 	// SetDrawLog: the flips this buffer raises (kernel interrupt contexts, bit 27) and draw_log's size at each.
 	std::vector<std::pair<uint32_t, uint32_t>> flip_marks;
 	struct UnmetWait {
@@ -1058,12 +1094,32 @@ public:
 	// (sceVideoOutSubmitEopFlip), 0 when not known: a title may write the flip's RELEASE_MEM itself, into a label of
 	// its own.
 	using DisplayFlipSourceFn = uint64_t (*)(uint32_t ctx);
+	// Inline frame-generation pass emitted right after displayCopy.s on the gfx ring, while the real frame's
+	// depth (HTILE) and velocity (DCC) targets are still untouched and coherent.
+	struct FgPass {
+		uint64_t shader_va  = 0;
+		uint64_t desc_va    = 0;
+		uint64_t out_va     = 0;
+		uint64_t prev_va    = 0;
+		uint64_t out_size   = 0;
+		uint64_t scratch_va = 0;
+		uint64_t vel_va     = 0;
+		uint64_t depth_va   = 0;
+		uint64_t fg_label   = 0; // flip label of the FG output buffer when it has a DisplayCopySlot, else 0
+		uint32_t width      = 0;
+		uint32_t height     = 0;
+		uint32_t rsrc1      = 0;
+		uint32_t rsrc2      = 0;
+	};
+	using DisplayFgPassFn = bool (*)(uint32_t ctx, FgPass* out);
 	// `code_va`: the pass's code (displayCopy.s), 256-byte aligned; 0 leaves the copies out.
-	void SetDisplayCopies(uint64_t code_va, DisplayCopiesFn copies, DisplayDccFn dcc, DisplayFlipSourceFn flip_source) {
+	void SetDisplayCopies(uint64_t code_va, DisplayCopiesFn copies, DisplayDccFn dcc, DisplayFlipSourceFn flip_source,
+	                      DisplayFgPassFn fg_pass = nullptr) {
 		m_display_copy_shader = code_va;
 		m_display_copies_fn   = copies;
 		m_display_dcc_fn      = dcc;
 		m_display_flip_source = flip_source;
+		m_display_fg_pass     = fg_pass;
 	}
 	// The registered video-out buffers: color targets there are drawn without DCC (DCC_ENABLE cleared
 	// before each draw, the guest's value back once the slot points elsewhere). The PS5 display engine
@@ -1328,6 +1384,9 @@ public:
 	// KYTY_NATIVE_GPU_AUDIT: the result also records the guest's sync packets (Pm4TranslateResult::sync), what refused
 	// the buffer (refusals) and each segment's GPU waits (Pm4Segment::audit_waits). The IB is the same.
 	void SetAudit(bool on) { m_audit = on; }
+	// Detailed per-packet verbatim/cut/opcode histograms (Pm4TranslateStats::ops, changed_ops, cut_ops,
+	// inserted_ops). Default on for unit tests; the native shadow backend turns it off when stats are disabled.
+	void SetDetailedStats(bool on) { m_detailed_stats = on; }
 
 	// Diagnostics: report every draw/dispatch whose resources reach [addr, addr + size) in
 	// Pm4TranslateResult::find_hits (user data, then tables two levels deep). 0 size: off.
@@ -1441,6 +1500,7 @@ private:
 	DisplayCopiesFn              m_display_copies_fn   = nullptr;
 	DisplayDccFn                 m_display_dcc_fn      = nullptr;
 	DisplayFlipSourceFn          m_display_flip_source = nullptr;
+	DisplayFgPassFn              m_display_fg_pass     = nullptr;
 	uint32_t                     m_display_dcc_off = 0;           // MRT slots drawn with DCC cleared
 	uint32_t                     m_display_dcc_gpu = 0;           // MRT slots whose CP INFO lost DCC on the GPU (EmitCpShadowDccOff)
 	uint32_t                     m_saved_display_dcc_gpu = 0;     // m_display_dcc_gpu at the GPU push
@@ -1504,6 +1564,8 @@ private:
 	bool                         m_collect_refs      = true;
 	bool                         m_draw_log          = false;
 	bool                         m_audit             = false; // SetAudit
+	bool                         m_detailed_stats    = true;  // SetDetailedStats
+	std::vector<uint32_t>        m_body_scratch;              // reused across Translate() calls (cleared on return)
 	bool                         m_lod_scan          = false;
 	uint32_t                     m_lod_scan_dwords   = 1024;
 	LodGuestReadFn               m_lod_read          = nullptr;

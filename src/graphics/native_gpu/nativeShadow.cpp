@@ -1693,12 +1693,8 @@ public:
 			             dcb.size(), run(m_collect_refs, true), run(false, true), run(m_collect_refs, false), clone_ms);
 		}
 		const double       translate_ms = pre != nullptr ? pre->before_ms + pre->core_ms : (NowSecShadow() - t_translate) * 1e3;
-		for (uint32_t i = 0; i < result.stats.event_type.size(); i++) {
-			m_event_type_hist[i] += result.stats.event_type[i];
-		}
-		m_verbatim_dw += result.stats.verbatim_dw;
 		m_total_dw += result.stats.total_dw;
-		m_verbatim_runs += result.stats.verbatim_runs;
+		m_trace_dw[acb ? 1 : 0] += result.stats.total_dw;
 		m_labels_native += result.stats.labels_native;
 		m_label_wb_stripped += result.stats.label_wb_stripped;
 		m_write_data_dw += result.stats.write_data_dw;
@@ -1706,25 +1702,29 @@ public:
 		m_direct_dw += result.stats.direct_dw;
 		m_context_ops += result.stats.context_ops;
 		m_context_checks += result.stats.context_checks;
-		for (size_t i = 0; i < 256; i++) {
-			m_changed_ops[acb ? 1 : 0][i] += result.stats.changed_ops[i];
-			m_ops[acb ? 1 : 0][i] += result.stats.ops[i];
-		}
-		for (size_t i = 0; i < m_run_hist.size(); i++) {
-			m_run_hist[i] += result.stats.run_hist[i];
-		}
-		{
+		if (m_detailed_stats) {
+			for (uint32_t i = 0; i < result.stats.event_type.size(); i++) {
+				m_event_type_hist[i] += result.stats.event_type[i];
+			}
+			m_verbatim_dw += result.stats.verbatim_dw;
+			m_verbatim_runs += result.stats.verbatim_runs;
+			for (size_t i = 0; i < 256; i++) {
+				m_changed_ops[acb ? 1 : 0][i] += result.stats.changed_ops[i];
+				m_ops[acb ? 1 : 0][i] += result.stats.ops[i];
+			}
+			for (size_t i = 0; i < m_run_hist.size(); i++) {
+				m_run_hist[i] += result.stats.run_hist[i];
+			}
 			CutStats& c = m_cut_stats[acb ? 1 : 0];
 			c.total_dw += result.stats.total_dw;
-			m_trace_dw[acb ? 1 : 0] += result.stats.total_dw;
 			c.cut_runs += result.stats.cut_runs;
 			for (size_t i = 0; i < c.cut_ops.size(); i++) {
 				c.cut_ops[i] += result.stats.cut_ops[i];
 				c.inserted_ops[i] += result.stats.inserted_ops[i];
 			}
-		}
-		for (uint32_t i = 0; i < result.stats.event_index.size(); i++) {
-			m_event_index_hist[i] += result.stats.event_index[i];
+			for (uint32_t i = 0; i < result.stats.event_index.size(); i++) {
+				m_event_index_hist[i] += result.stats.event_index[i];
+			}
 		}
 		// KYTY_NATIVE_GPU_AUDIT: each buffer once, here: before an ACB dry run returns, and before the refusals below.
 		const int audit_kind = acb ? 1 : agr ? 2 : 0;
@@ -2017,6 +2017,7 @@ public:
 				return false;
 			}
 			NoteDisplayCopies(result.display_copies);
+			NoteFgPasses(result.fg_passes);
 			m_cps_preambles += result.stats.cp_shadow_preambles;
 			m_cps_load_dw += result.stats.cp_shadow_load_dw;
 			m_cps_load_regs += result.stats.cp_shadow_load_regs;
@@ -2337,6 +2338,7 @@ public:
 		slot.surface   = s;
 		slot.installed = false;
 		slot.resident.store(false, std::memory_order_relaxed);
+		slot.fg_direct.store(false, std::memory_order_relaxed);
 		slot.dcc.store(0, std::memory_order_relaxed);
 		slot.dcc67.store(0, std::memory_order_relaxed);
 		slot.plain.store(s.plain, std::memory_order_relaxed);
@@ -2412,8 +2414,9 @@ public:
 		const auto dcc  = [](uint64_t source, uint64_t at, uint32_t dcc6, uint32_t dcc7) {
             Shadow::Instance().NoteDisplayDcc(source, at, dcc6, dcc7);
         };
-		const auto flip = [](uint32_t ctx) { return Shadow::Instance().FlipSource(ctx); };
-		m_translator.SetDisplayCopies(m_submitter->DisplayCopyVa(), list, dcc, flip);
+		const auto flip    = [](uint32_t ctx) { return Shadow::Instance().FlipSource(ctx); };
+		const auto fg_pass = [](uint32_t ctx, Pm4Translator::FgPass* out) { return Shadow::Instance().ReadFgPass(ctx, out); };
+		m_translator.SetDisplayCopies(m_submitter->DisplayCopyVa(), list, dcc, flip, fg_pass);
 		m_acb_translator.SetDisplayCopies(m_submitter->DisplayCopyVa(), list, dcc, flip);
 #endif
 	}
@@ -2475,9 +2478,85 @@ public:
 		}
 	}
 
+	// Inline frame-generation passes emitted inside emit_display_copy for these flips.
+	void NoteFgPasses(const std::vector<std::pair<uint32_t, uint64_t>>& passes) {
+		for (const auto& [ctx, fg_label]: passes) {
+			m_flip_fg_done[ctx & 0xffu].store(ctx, std::memory_order_release);
+			if (fg_label != 0) {
+				for (auto& slot: m_display_copies) {
+					if (slot.source.load(std::memory_order_acquire) != 0 &&
+					    slot.label.load(std::memory_order_acquire) == fg_label) {
+						slot.fg_direct.store(true, std::memory_order_release);
+						break;
+					}
+				}
+			}
+		}
+	}
+
+	void NoteFgPass(uint32_t ctx, const NativeFgPass& p) {
+		auto& slot = m_fg_passes[ctx & 0xffu];
+		slot.seq.fetch_add(1, std::memory_order_acq_rel);
+		slot.ctx             = ctx;
+		slot.pass.shader_va  = p.shader_va;
+		slot.pass.desc_va    = p.desc_va;
+		slot.pass.out_va     = p.out_va;
+		slot.pass.prev_va    = p.prev_va;
+		slot.pass.out_size   = p.out_size;
+		slot.pass.scratch_va = p.scratch_va;
+		slot.pass.vel_va     = p.vel_va;
+		slot.pass.depth_va   = p.depth_va;
+		slot.pass.fg_label   = p.fg_label;
+		slot.pass.width      = p.width;
+		slot.pass.height     = p.height;
+		slot.pass.rsrc1      = p.rsrc1;
+		slot.pass.rsrc2      = p.rsrc2;
+		slot.seq.fetch_add(1, std::memory_order_acq_rel);
+	}
+
+	bool ReadFgPass(uint32_t ctx, Pm4Translator::FgPass* out) const {
+		const auto& slot = m_fg_passes[ctx & 0xffu];
+		for (int tries = 0; tries < 4; tries++) {
+			const uint32_t seq = slot.seq.load(std::memory_order_acquire);
+			if ((seq & 1u) != 0) {
+				continue;
+			}
+			const uint32_t              slot_ctx = slot.ctx;
+			const Pm4Translator::FgPass pass     = slot.pass;
+			if (slot.seq.load(std::memory_order_acquire) == seq) {
+				if (slot_ctx == ctx && ctx != 0) {
+					*out = pass;
+					return true;
+				}
+				return false;
+			}
+		}
+		return false;
+	}
+
+	bool TakeFgPassDone(uint32_t ctx) {
+		return ctx != 0 && m_flip_fg_done[ctx & 0xffu].exchange(0, std::memory_order_acq_rel) == ctx;
+	}
+
+	[[nodiscard]] uint64_t DisplayPlainAddress(uint64_t label) const {
+		for (const auto& slot: m_display_copies) {
+			if (slot.source.load(std::memory_order_acquire) != 0 && slot.label.load(std::memory_order_acquire) == label) {
+				return slot.plain.load(std::memory_order_relaxed);
+			}
+		}
+		return 0;
+	}
+
 	// ShadowNoteFlipContext: the flip requests are few at a time, and their contexts differ in the low byte.
 	void NoteFlipContext(uint32_t ctx, uint64_t source) {
 		m_flip_copied[ctx & 0xffu].store(0, std::memory_order_relaxed);
+		m_flip_fg_done[ctx & 0xffu].store(0, std::memory_order_relaxed);
+		{
+			auto& slot = m_fg_passes[ctx & 0xffu];
+			slot.seq.fetch_add(1, std::memory_order_acq_rel);
+			slot.ctx = 0;
+			slot.seq.fetch_add(1, std::memory_order_acq_rel);
+		}
 		m_flip_sources[ctx & 0xffu].store(source, std::memory_order_release);
 	}
 	[[nodiscard]] uint64_t FlipSource(uint32_t ctx) const { return m_flip_sources[ctx & 0xffu].load(std::memory_order_acquire); }
@@ -2496,6 +2575,9 @@ public:
 				continue;
 			}
 			*plain = slot.plain.load(std::memory_order_relaxed);
+			if (slot.fg_direct.load(std::memory_order_acquire)) {
+				return true;
+			}
 			if (ctx != 0 && m_flip_copied[ctx & 0xffu].exchange(0, std::memory_order_acq_rel) == ctx) {
 				return true;
 			}
@@ -6379,10 +6461,13 @@ private:
 			std::fprintf(stderr, "native shadow: seeded %zu PS5 context register defaults (version 11 public)\n", defaults.size());
 		}
 		LoadAgcStartState();
-		m_stats = EnvOn("KYTY_NATIVE_GPU_STATS");
-		m_audit = AuditOn();
+		m_stats          = EnvOn("KYTY_NATIVE_GPU_STATS");
+		m_detailed_stats = m_stats || EnvOn("KYTY_NATIVE_GPU_FLIP_STATS");
+		m_audit          = AuditOn();
 		m_translator.SetAudit(m_audit);
 		m_acb_translator.SetAudit(m_audit);
+		m_translator.SetDetailedStats(m_detailed_stats);
+		m_acb_translator.SetDetailedStats(m_detailed_stats);
 		m_audit_start = NowSecShadow();
 		if (m_audit) {
 			std::fprintf(stderr, "native audit: on (KYTY_NATIVE_GPU_AUDIT): CPU clocks and counters only, the GPU runs the same packets\n");
@@ -7411,10 +7496,16 @@ private:
 		std::atomic<bool>     warned {false};
 		std::atomic<bool>     said {false};
 		std::atomic<bool>     resident {false}; // the plain buffer has been made resident for a job of the copy's own
+		std::atomic<bool>     fg_direct {false}; // inline FG renders directly into `plain`, skipping CopyDisplayNow
 		// How the title draws the buffer with DCC (Pm4Translator::DisplayCopy): the metadata's address, and the source
 		// descriptor's dwords 6 (low) and 7.
 		std::atomic<uint64_t> dcc {0};
 		std::atomic<uint64_t> dcc67 {0};
+	};
+	struct FgPassSlot {
+		std::atomic<uint32_t> seq {0};
+		uint32_t              ctx = 0;
+		Pm4Translator::FgPass pass {};
 	};
 	static constexpr uint32_t                      kDisplayCopySlots  = 32;
 	static constexpr uint32_t                      kDisplayCopyTables = 256;
@@ -7422,6 +7513,8 @@ private:
 	bool                                           m_display_copy_code = false; // the pass's code is in place
 	std::array<std::atomic<uint64_t>, 256>         m_flip_sources {};           // NoteFlipContext
 	std::array<std::atomic<uint32_t>, 256>         m_flip_copied {};            // NoteDisplayCopies: the flips with a pass
+	std::array<FgPassSlot, 256>                    m_fg_passes;                 // NoteFgPass: inline FG pass per flip ctx
+	std::array<std::atomic<uint32_t>, 256>         m_flip_fg_done {};           // NoteFgPasses: flips that ran inline FG
 	std::mutex                                     m_display_copy_mutex;        // CopyDisplayNow, one job at a time
 	double        m_busy_s      = 0.0;
 	double        m_wait_lock_s = 0.0;
@@ -7467,6 +7560,7 @@ private:
 	std::array<uint32_t, 3> m_flip_hist {}; // flip intervals: on time, one refresh late, later
 	std::set<std::tuple<uint64_t, uint32_t, uint32_t, uint32_t>> m_find_seen; // KYTY_NATIVE_GPU_FIND hits logged
 	bool          m_stats          = false;
+	bool          m_detailed_stats = false;
 	uint32_t      m_stats_logged   = 0;
 	int64_t       m_dump_regs_frame = -1;
 	std::string   m_breadcrumbs; // KYTY_NATIVE_GPU_BREADCRUMBS directory, empty when off
@@ -9685,6 +9779,20 @@ void ShadowNoteFlipContext(uint32_t ctx, uint64_t label) {
 
 bool ShadowDisplayPlain(uint64_t label, uint32_t ctx, uint64_t* plain) {
 	return DisplayCopyMode() != 0 && Shadow::Instance().DisplayPlain(label, ctx, plain);
+}
+
+uint64_t ShadowDisplayPlainAddress(uint64_t label) {
+	return DisplayCopyMode() != 0 ? Shadow::Instance().DisplayPlainAddress(label) : 0;
+}
+
+void ShadowNoteFgPass(uint32_t ctx, const NativeFgPass& pass) {
+	if (DisplayCopyMode() != 0) {
+		Shadow::Instance().NoteFgPass(ctx, pass);
+	}
+}
+
+bool ShadowTakeFgPassDone(uint32_t ctx) {
+	return DisplayCopyMode() != 0 && Shadow::Instance().TakeFgPassDone(ctx);
 }
 
 bool DirectPresentWanted() {

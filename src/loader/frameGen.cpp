@@ -4,6 +4,7 @@
 #include "loader/runtimeLinker.h"
 #include "loader/symbolDatabase.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -55,7 +56,7 @@ constexpr uint64_t kPoolRvas[10] = {0xc7a3e1,  0xc7a627,  0x148f3b7, 0x64a230e, 
                                     0x8480de4, 0x84811d7, 0x85443a4, 0x8b032ec, 0x8b03968};
 
 #pragma pack(push, 1)
-struct Syms { // struct fg_rt_syms, 1184 bytes
+struct Syms { // struct fg_rt_syms, 4256 bytes (kSymsRva has 8192 bytes of zero padding)
 	uint32_t magic;
 	uint32_t flags;
 	uint64_t base;
@@ -81,10 +82,12 @@ struct Syms { // struct fg_rt_syms, 1184 bytes
 	uint32_t half_out_h_bits;
 	uint32_t shader_size;
 	uint32_t reserved;
-	uint8_t  shader_code[1024];
+	uint8_t  shader_code[4096];
 };
 #pragma pack(pop)
-static_assert(sizeof(Syms) == 1184, "fg_rt_syms is 1184 bytes");
+static_assert(sizeof(Syms) == 4256, "fg_rt_syms is 4256 bytes");
+
+std::atomic<uint64_t> g_ctx_va {0};
 
 bool ReadFile(const std::string& path, std::vector<uint8_t>* out) {
 	std::ifstream f(path, std::ios::binary);
@@ -139,7 +142,7 @@ bool InstallIfRequested(Program* program, const SymbolDatabase* symbols) {
 		return Fail("fg_runtime.bin / fg_shader.bin not found in KYTY_FG_RUNTIME");
 	}
 	if (shader.size() > sizeof(Syms::shader_code)) {
-		return Fail("shader larger than 1024 bytes");
+		return Fail("shader larger than 4096 bytes");
 	}
 
 	Syms syms {};
@@ -251,12 +254,17 @@ bool InstallIfRequested(Program* program, const SymbolDatabase* symbols) {
 	for (const auto& h: hooks) {
 		Write(base + h[0], &h[1], 8);
 	}
+	g_ctx_va.store(base + kCtxRva, std::memory_order_release);
 	std::printf("frame gen: installed (HSgod fg_runtime %zu B at eboot+0x%llx, shader %u B, output "
 	            "%ux%u, main pool -64 MiB); "
 	            "RegisterBuffers2/SubmitFlip/SetFlipRate and TAA2U/PSSR Execute hooked\n",
 	            runtime.size(), static_cast<unsigned long long>(cave_rva), syms.shader_size,
 	            syms.out_w, syms.out_h);
 	return true;
+}
+
+uint64_t ContextVa() {
+	return g_ctx_va.load(std::memory_order_acquire);
 }
 
 } // namespace Loader::FrameGen

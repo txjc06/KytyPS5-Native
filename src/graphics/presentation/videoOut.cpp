@@ -27,8 +27,10 @@
 #include "libs/errno.h"
 #include "libs/hmd2.h"
 #include "libs/libs.h"
+#include "loader/frameGen.h"
 #include "loader/systemContent.h"
 
+#include <bit>
 #include <string_view>
 #include <cstdlib>
 #include <algorithm>
@@ -1431,6 +1433,318 @@ static bool FrameGenFlips() {
 	return on;
 }
 
+namespace {
+
+constexpr uint32_t kFgHandoffMagic   = 0x47464844u; // 'GFHD'
+constexpr uint64_t kFgScratchOffset  = 0x01fe0000ull;
+constexpr uint64_t kFgHandoffOffset  = 0x01fe0c00ull;
+constexpr uint64_t kFgInlineOffset   = 0x01fe0f90ull;
+constexpr uint64_t kFgDescRingOffset = 0x01fe4000ull;
+
+struct FgHandoff {
+	uint32_t magic;
+	uint32_t seq;
+	uint32_t vel_td[8];
+	uint32_t dep_td[8];
+	uint32_t m_bits[12];
+	uint32_t cut_ok;
+	uint32_t img_fmt;
+	uint32_t out_w;
+	uint32_t out_h;
+	uint32_t ready;
+	uint32_t rsrc1;
+	uint32_t rsrc2;
+	uint32_t pad0;
+	uint64_t shader_va;
+	uint64_t fg_buf_va;
+};
+static_assert(sizeof(FgHandoff) == 0xa8);
+
+bool InlineFgEnabled() {
+	static const bool on = [] {
+		if (!FrameGenFlips()) {
+			return false;
+		}
+		const char* v = std::getenv("KYTY_FG_INLINE");
+		return v == nullptr || v[0] != '0';
+	}();
+	return on;
+}
+
+bool InlineFgActive() {
+	if (!InlineFgEnabled()) {
+		return false;
+	}
+	const uint64_t ctx_va = Loader::FrameGen::ContextVa();
+	if (ctx_va == 0) {
+		return false;
+	}
+	const uint64_t fg_buf_va = *reinterpret_cast<const volatile uint64_t*>(ctx_va + 0x38u);
+	if (fg_buf_va == 0) {
+		return false;
+	}
+	return __atomic_load_n(reinterpret_cast<const uint32_t*>(fg_buf_va + kFgInlineOffset), __ATOMIC_ACQUIRE) != 0u;
+}
+
+uint64_t TsharpBaseVa(const uint32_t td[8]) {
+	if (td[0] == 0u && (td[1] & 0xffu) == 0u) {
+		return 0;
+	}
+	return (static_cast<uint64_t>(td[0]) << 8u) | (static_cast<uint64_t>(td[1] & 0xffu) << 40u);
+}
+
+void FillFgSwapTsharp(volatile uint32_t* t, uint64_t va, uint32_t w, uint32_t h, uint32_t fmt, uint32_t tile_mode) {
+	const uint32_t wm1 = w - 1u;
+	const uint32_t hm1 = h - 1u;
+	t[0]               = static_cast<uint32_t>(va >> 8u);
+	t[1]               = static_cast<uint32_t>((va >> 40u) & 0xffu) | (fmt << 20u) | ((wm1 & 3u) << 30u);
+	t[2]               = ((wm1 >> 2u) & 0xfffu) | ((hm1 & 0x3fffu) << 14u);
+	t[3]               = 0x0facu | (tile_mode << 20u) | (9u << 28u);
+	t[4]               = 0u;
+	t[5]               = 7u << 20u;
+	t[6]               = 0u;
+	t[7]               = 0u;
+}
+
+// Inline GFX-ring frame generation: builds the 320-byte fg_blend.s descriptor table for the real
+// frame being flipped (`index` 0 or 1) and hands it to Pm4Translator's emit_display_copy so
+// fg_blend.s executes right after displayCopy.s while depth (HTILE) and velocity (DCC) are untouched.
+void TryScheduleInlineFg(VideoOutConfig& port, int index, uint32_t ctx) {
+	if (!InlineFgEnabled() || Graphics::NativeGpu::DisplayCopyMode() == 0 || (index != 0 && index != 1)) {
+		return;
+	}
+	const uint64_t ctx_va = Loader::FrameGen::ContextVa();
+	if (ctx_va == 0) {
+		return;
+	}
+	const uint64_t fg_buf_va = *reinterpret_cast<const volatile uint64_t*>(ctx_va + 0x38u);
+	if (fg_buf_va == 0) {
+		return;
+	}
+	const auto* src_h = reinterpret_cast<const volatile FgHandoff*>(fg_buf_va + kFgHandoffOffset);
+	FgHandoff   h {};
+	bool        have_h = false;
+	for (int tries = 0; tries < 4; tries++) {
+		const uint32_t seq = __atomic_load_n(reinterpret_cast<const uint32_t*>(fg_buf_va + kFgHandoffOffset + 4u), __ATOMIC_ACQUIRE);
+		if ((seq & 1u) != 0u || seq == 0u) {
+			continue;
+		}
+		h.magic = src_h->magic;
+		if (h.magic != kFgHandoffMagic) {
+			return;
+		}
+		h.seq = seq;
+		for (int i = 0; i < 8; i++) {
+			h.vel_td[i] = src_h->vel_td[i];
+			h.dep_td[i] = src_h->dep_td[i];
+		}
+		for (int i = 0; i < 12; i++) {
+			h.m_bits[i] = src_h->m_bits[i];
+		}
+		h.cut_ok    = src_h->cut_ok;
+		h.img_fmt   = src_h->img_fmt;
+		h.out_w     = src_h->out_w;
+		h.out_h     = src_h->out_h;
+		h.ready     = src_h->ready;
+		h.rsrc1     = src_h->rsrc1;
+		h.rsrc2     = src_h->rsrc2;
+		h.shader_va = src_h->shader_va;
+		h.fg_buf_va = src_h->fg_buf_va;
+		const uint32_t seq2 = __atomic_load_n(reinterpret_cast<const uint32_t*>(fg_buf_va + kFgHandoffOffset + 4u), __ATOMIC_ACQUIRE);
+		if (seq2 == seq) {
+			have_h = true;
+			break;
+		}
+	}
+	if (!have_h || h.ready != 1u || h.shader_va == 0 || h.fg_buf_va != fg_buf_va || h.rsrc1 == 0 || h.rsrc2 == 0) {
+		return;
+	}
+	// Only schedule on real upscaled gameplay frames (handoff.seq advances once per TAA2U/PSSR Execute);
+	// skips menus/loading screens so stale depth/velocity descriptors are never sampled.
+	static std::atomic<uint32_t> s_last_seq {0};
+	uint32_t                     prev_seq = s_last_seq.load(std::memory_order_relaxed);
+	if (h.seq == prev_seq || !s_last_seq.compare_exchange_strong(prev_seq, h.seq, std::memory_order_acq_rel)) {
+		return;
+	}
+
+	const int            fg_idx = 2 + (index & 1);
+	VideoOutBuffer       buf_curr {};
+	VideoOutBuffer       buf_prev {};
+	VideoOutBuffer       buf_fg {};
+	BufferAttributeGroup group {};
+	uint64_t             curr_label = 0;
+	uint64_t             prev_label = 0;
+	uint64_t             fg_label   = 0;
+	{
+		Common::LockGuard lock(port.mutex);
+		if (!port.opened || port.bus != VIDEO_OUT_BUS_TYPE_MAIN) {
+			return;
+		}
+		buf_curr = port.buffers[static_cast<size_t>(index)];
+		buf_prev = port.buffers[static_cast<size_t>(index ^ 1)];
+		buf_fg   = port.buffers[static_cast<size_t>(fg_idx)];
+		if (!buf_curr.Occupied() || !buf_prev.Occupied() || !buf_fg.Occupied() ||
+		    buf_curr.group_index < 0 || buf_curr.group_index >= VIDEO_OUT_BUFFER_ATTRIBUTE_NUM_MAX) {
+			return;
+		}
+		group = port.groups[static_cast<size_t>(buf_curr.group_index)];
+		if (!group.occupied) {
+			return;
+		}
+		curr_label = reinterpret_cast<uint64_t>(&port.labels[static_cast<size_t>(index)]);
+		prev_label = reinterpret_cast<uint64_t>(&port.labels[static_cast<size_t>(index ^ 1)]);
+		fg_label   = reinterpret_cast<uint64_t>(&port.labels[static_cast<size_t>(fg_idx)]);
+	}
+
+	const uint64_t curr_plain = Graphics::NativeGpu::ShadowDisplayPlainAddress(curr_label);
+	const uint64_t prev_plain = Graphics::NativeGpu::ShadowDisplayPlainAddress(prev_label);
+	if (curr_plain == 0 || prev_plain == 0) {
+		return;
+	}
+	const uint64_t fg_plain = Graphics::NativeGpu::ShadowDisplayPlainAddress(fg_label);
+	const uint64_t out_va   = fg_plain != 0 ? fg_plain : buf_fg.data_address;
+	if (out_va == 0) {
+		return;
+	}
+
+	const uint32_t width  = group.attribute.width;
+	const uint32_t height = group.attribute.height;
+	if (width < 64u || height < 64u) {
+		return;
+	}
+	uint32_t img_fmt = h.img_fmt != 0u ? h.img_fmt : 0x32u;
+	if (Graphics::VideoOutPixelFormatInfo fmt_info {}; Graphics::DecodeVideoOutPixelFormat(group.attribute.pixel_format, fmt_info)) {
+		switch (fmt_info.guest_format) {
+			case Graphics::Prospero::BufferFormat::k8_8_8_8Srgb:
+			case Graphics::Prospero::BufferFormat::k8_8_8_8UNorm: img_fmt = 0x38u; break;
+			case Graphics::Prospero::BufferFormat::k10_10_10_2UNorm: img_fmt = 0x32u; break;
+			case Graphics::Prospero::BufferFormat::k16_16_16_16Float: img_fmt = static_cast<uint32_t>(fmt_info.guest_format); break;
+			default: break;
+		}
+	}
+	BufferAttributeGroup plain_group                   = group;
+	plain_group.category                               = VIDEO_OUT_BUFFER_ATTRIBUTE_CATEGORY_UNCOMPRESSED;
+	plain_group.attribute.dcc_control                  = 0;
+	plain_group.attribute.dcc_cb_register_clear_color  = 0;
+	VideoOutBuffer plain_buf                           = buf_curr;
+	plain_buf.metadata_address                         = 0;
+	const auto     plain_info                          = plain_group.ImageInfo(plain_buf);
+	const uint32_t tile_mode                           = static_cast<uint32_t>(plain_info.tile_mode);
+	const uint64_t out_size                            = plain_info.data.size;
+
+	static std::atomic<uint32_t> s_desc_seq {0};
+	const uint64_t               desc_va = fg_buf_va + kFgDescRingOffset + 0x200ull * (s_desc_seq.fetch_add(1, std::memory_order_relaxed) & 7u);
+	auto*                        dt      = reinterpret_cast<volatile uint32_t*>(desc_va);
+
+	FillFgSwapTsharp(dt + 0, curr_plain, width, height, img_fmt, tile_mode);
+	FillFgSwapTsharp(dt + 8, prev_plain, width, height, img_fmt, tile_mode);
+	FillFgSwapTsharp(dt + 16, out_va, width, height, img_fmt, tile_mode);
+	for (int j = 0; j < 8; j++) {
+		dt[24 + j] = h.vel_td[j];
+	}
+	uint32_t vel_w  = 2112u;
+	uint32_t vel_h  = 1188u;
+	uint32_t vel_ok = 0u;
+	if (h.vel_td[0] != 0u) {
+		const uint32_t w = (((h.vel_td[2] & 0xfffu) << 2u) | ((h.vel_td[1] >> 30u) & 3u)) + 1u;
+		const uint32_t hh = ((h.vel_td[2] >> 14u) & 0x3fffu) + 1u;
+		if (w >= 640u && w <= 3840u && hh >= 360u && hh <= 2160u) {
+			vel_w  = w;
+			vel_h  = hh;
+			vel_ok = h.cut_ok != 0u ? 1u : 0u;
+		}
+	}
+	// +0x80: vel_w, vel_h, vel_ok, max_x
+	dt[32] = vel_w;
+	dt[33] = vel_h;
+	dt[34] = vel_ok;
+	dt[35] = width - 1u;
+	// +0x90: max_y, hud_tl_x, hud_tl_y, hud_tr_x
+	dt[36] = height - 1u;
+	dt[37] = (width * 1040u) / 3840u;
+	dt[38] = (height * 240u) / 2160u;
+	dt[39] = (width * 2760u) / 3840u;
+	// +0xa0: IEEE-754 bits of 1/out_w, 1/out_h, 0.5*out_w, 0.5*out_h
+	dt[40] = std::bit_cast<uint32_t>(1.0f / static_cast<float>(width));
+	dt[41] = std::bit_cast<uint32_t>(1.0f / static_cast<float>(height));
+	dt[42] = std::bit_cast<uint32_t>(0.5f * static_cast<float>(width));
+	dt[43] = std::bit_cast<uint32_t>(0.5f * static_cast<float>(height));
+	// +0xb0: hud_tr_y, hud_mm_x, hud_mm_y, hud_br_x
+	dt[44] = (height * 280u) / 2160u;
+	dt[45] = (width * 880u) / 3840u;
+	dt[46] = (height * 1520u) / 2160u;
+	dt[47] = (width * 2920u) / 3840u;
+	// +0xc0: depth T# + +0xe0..+0x10c: static camera reprojection S (4x3)
+	uint32_t dep_ok = 0u;
+	if (vel_ok != 0u && h.dep_td[0] != 0u && width == h.out_w && height == h.out_h) {
+		const uint32_t dw = (((h.dep_td[2] & 0xfffu) << 2u) | ((h.dep_td[1] >> 30u) & 3u)) + 1u;
+		const uint32_t dh = ((h.dep_td[2] >> 14u) & 0x3fffu) + 1u;
+		if (dw == vel_w && dh == vel_h) {
+			dep_ok = 1u;
+		}
+	}
+	if (dep_ok != 0u) {
+		for (int j = 0; j < 8; j++) {
+			dt[48 + j] = h.dep_td[j];
+		}
+		for (int j = 0; j < 12; j++) {
+			dt[56 + j] = h.m_bits[j];
+		}
+	} else {
+		for (int j = 0; j < 8; j++) {
+			dt[48 + j] = h.vel_td[j];
+		}
+		for (int j = 0; j < 12; j++) {
+			dt[56 + j] = 0u;
+		}
+		dt[56] = 0x3f800000u; // m00 = 1.0f
+		dt[61] = 0x3f800000u; // m11 = 1.0f
+		dt[67] = 0x3f800000u; // m33 = 1.0f
+	}
+	// +0x110: GFX10 S# bilinear clamp-to-edge sampler
+	dt[68] = 0x00000092u;
+	dt[69] = 0x00000000u;
+	dt[70] = 0x00500000u;
+	dt[71] = 0x00000000u;
+	// +0x120: hud_br_y, hud_bc_x0, hud_bc_x1, hud_bc_y
+	dt[72] = (height * 1520u) / 2160u;
+	dt[73] = (width * 1040u) / 3840u;
+	dt[74] = (width * 2800u) / 3840u;
+	dt[75] = (height * 1900u) / 2160u;
+	// +0x130: ret_x0, ret_y0, 0, 0
+	dt[76] = (width >> 1u) - 24u;
+	dt[77] = (height >> 1u) - 24u;
+	dt[78] = 0u;
+	dt[79] = 0u;
+
+	std::atomic_thread_fence(std::memory_order_release);
+	__atomic_store_n(reinterpret_cast<uint32_t*>(fg_buf_va + kFgInlineOffset), 1u, __ATOMIC_RELEASE);
+
+	Graphics::NativeGpu::NativeFgPass pass {};
+	pass.shader_va  = h.shader_va;
+	pass.desc_va    = desc_va;
+	pass.out_va     = out_va;
+	pass.prev_va    = prev_plain;
+	pass.out_size   = out_size;
+	pass.scratch_va = fg_buf_va + kFgScratchOffset;
+	pass.vel_va     = vel_ok != 0u ? TsharpBaseVa(h.vel_td) : 0;
+	pass.depth_va   = dep_ok != 0u ? TsharpBaseVa(h.dep_td) : 0;
+	pass.fg_label   = fg_plain != 0 ? fg_label : 0;
+	pass.width      = width;
+	pass.height     = height;
+	pass.rsrc1      = h.rsrc1;
+	pass.rsrc2      = h.rsrc2;
+	Graphics::NativeGpu::ShadowNoteFgPass(ctx, pass);
+
+	static std::atomic<bool> s_logged {false};
+	if (!s_logged.exchange(true, std::memory_order_relaxed)) {
+		std::fprintf(stderr, "frame gen: inline gfx-ring dispatch active (%ux%u, fmt 0x%x, out %s)\n", width, height, img_fmt,
+		             fg_plain != 0 ? "plain" : "direct");
+	}
+}
+
+} // namespace
+
 bool FlipQueue::Reserve(VideoOutConfig& cfg, int index, int flip_mode, int64_t flip_arg, FlipRequestSource source,
                         uint64_t& request_id, size_t capacity) {
 	Common::LockGuard lock(m_mutex);
@@ -1878,9 +2192,12 @@ bool FlipQueue::TakeEopFlip(uint32_t ctx, uint64_t& request_id) {
 			request->eop_order = ++m_eop_order;
 			request_id         = request->id;
 			if (queue == &m_requests && FrameGenFlips()) {
-				request->cfg->fg_rendered_time  = LibKernel::KernelGetProcessTime();
-				request->cfg->fg_rendered_index = request->index;
-				request->cfg->fg_rendered_arg   = request->flip_arg;
+				const bool inline_done = Graphics::NativeGpu::ShadowTakeFgPassDone(ctx);
+				if (!InlineFgActive() || inline_done) {
+					request->cfg->fg_rendered_time  = LibKernel::KernelGetProcessTime();
+					request->cfg->fg_rendered_index = request->index;
+					request->cfg->fg_rendered_arg   = request->flip_arg;
+				}
 			}
 			// The release wrote 1 into the label before its interrupt; a Flip that took the buffer off the screen in
 			// between saw no EOP order yet and cleared it. With the order given, Flip leaves the label alone.
@@ -3255,9 +3572,10 @@ int VideoOutDriver::SubmitEopFlip(int handle, int index, int flip_mode, int64_t 
 			EXIT_IF(request_id == 0);
 			*ctx = EopFlipContext(request_id);
 			// Native rendering: the buffer this context's flip shows (ShadowAddDisplayCopy).
-			if (const auto* port = m_impl->Get(handle); port != nullptr) {
+			if (auto* port = m_impl->Get(handle); port != nullptr) {
 				Graphics::NativeGpu::ShadowNoteFlipContext(
 				    *ctx, index >= 0 && index < VIDEO_OUT_BUFFER_NUM_MAX ? reinterpret_cast<uint64_t>(&port->labels[static_cast<size_t>(index)]) : 0);
+				TryScheduleInlineFg(*port, index, *ctx);
 			}
 			return OK;
 		}

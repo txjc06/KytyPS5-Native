@@ -12,6 +12,7 @@
 #include "loader/symbolDatabase.h"
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
+#include "graphics/native_gpu/gemBacking.h"
 #include "graphics/native_gpu/hostCallTimes.h"
 #endif
 
@@ -1808,6 +1809,51 @@ private:
 				barrier = Advance(m_queues[p], m_pieces[p], &waiting, &poll);
 			}
 			if (barrier != nullptr) {
+				if (m_mapper && std::holds_alternative<CommandBufferState::AmmMapCommand>(barrier->commands[barrier->cursor].data)) {
+					constexpr size_t kMaxAmmBatch = 64;
+					const size_t     start        = barrier->cursor;
+					size_t           end          = start + 1;
+					while (end < barrier->commands.size() && end - start < kMaxAmmBatch) {
+						const auto* next = std::get_if<CommandBufferState::AmmMapCommand>(&barrier->commands[end].data);
+						if (next == nullptr) {
+							break;
+						}
+						if (next->size != 0 && QueueOrderOn() &&
+						    g_queue_order.ReadHolds(barrier->seq, next->va, next->va + next->size) != 0) {
+							break;
+						}
+						end++;
+					}
+					lock.unlock();
+					size_t failed_at = kNone;
+					int    failed_rc = OK;
+					size_t ran       = 0;
+					{
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && KYTY_GEM_BACKING_SUPPORTED
+						Libs::Graphics::NativeGpu::GemBacking::DeferVaSync defer_va(LibKernel::Memory::GetGemBacking());
+#endif
+						for (size_t i = start; i < end; i++) {
+							const auto& cmd = barrier->commands[i];
+							const int   rc  = ExecuteCommand(cmd);
+							LogCommand(cmd, rc, barrier->priority);
+							ran++;
+							if (rc != OK) {
+								failed_at = i;
+								failed_rc = rc;
+								break;
+							}
+						}
+					}
+					lock.lock();
+					barrier->busy = false;
+					if (failed_at != kNone) {
+						Fail(*barrier, failed_at, failed_rc);
+					}
+					barrier->cursor += ran;
+					g_queue_order.MapperRan(barrier->seq, barrier->cursor);
+					PokeOther();
+					continue;
+				}
 				const auto& command = barrier->commands[barrier->cursor];
 				const bool  counter = std::holds_alternative<CommandBufferState::WriteCounterCommand>(command.data);
 				lock.unlock();

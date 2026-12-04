@@ -2822,6 +2822,9 @@ int MapAutomaticMemory(uint64_t vaddr, size_t size, int type, int prot) {
 		return result;
 	}
 	// The pieces map into the validated reservation.
+#if KYTY_GEM_BACKING_SUPPORTED
+	Libs::Graphics::NativeGpu::GemBacking::DeferVaSync defer_va(GetGemBacking());
+#endif
 	uint64_t mapped = 0;
 	for (const auto& [offset, length]: ranges) {
 		void* address = reinterpret_cast<void*>(vaddr + mapped);
@@ -3567,6 +3570,9 @@ int CommitAmmMemory(uint64_t vaddr, size_t size, int type, int prot) {
 
 	std::vector<VirtualRanges::Range> ranges;
 	g_virtual_ranges->QueryFragments(vaddr, size, &ranges);
+#if KYTY_GEM_BACKING_SUPPORTED
+	Libs::Graphics::NativeGpu::GemBacking::DeferVaSync defer_va(GetGemBacking());
+#endif
 	auto commit = [&](uint64_t start, uint64_t length) {
 		return length == 0 ? OK : MapAutomaticMemory(start, length, type, prot);
 	};
@@ -3610,6 +3616,9 @@ int KYTY_SYSV_ABI KernelBatchMap2(KernelBatchMapEntry* entries, int num_entries,
 	}
 
 	int processed = 0;
+#if KYTY_GEM_BACKING_SUPPORTED
+	Libs::Graphics::NativeGpu::GemBacking::DeferVaSync defer_va(num_entries > 1 ? GetGemBacking() : nullptr);
+#endif
 
 	for (int i = 0; i < num_entries; i++, processed++) {
 		auto* entry = &entries[i];

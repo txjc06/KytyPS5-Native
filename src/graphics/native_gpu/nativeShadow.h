@@ -123,6 +123,26 @@ void ShadowNoteFlipContext(uint32_t ctx, uint64_t label);
 // plain buffer to present. The flip's command buffer carried the copy pass, or (a flip submitted from the CPU has no
 // packet to put it in front of) the pass runs now as a job of its own and is waited for.
 bool ShadowDisplayPlain(uint64_t label, uint32_t ctx, uint64_t* plain);
+// Lock-free lookup of a registered video-out buffer's plain copy VA (0 when it has none).
+uint64_t ShadowDisplayPlainAddress(uint64_t label);
+// Inline frame-generation pass scheduled on a real EOP flip context (executed inside emit_display_copy on the gfx ring).
+struct NativeFgPass {
+	uint64_t shader_va  = 0;
+	uint64_t desc_va    = 0;
+	uint64_t out_va     = 0;
+	uint64_t prev_va    = 0;
+	uint64_t out_size   = 0;
+	uint64_t scratch_va = 0;
+	uint64_t vel_va     = 0;
+	uint64_t depth_va   = 0;
+	uint64_t fg_label   = 0;
+	uint32_t width      = 0;
+	uint32_t height     = 0;
+	uint32_t rsrc1      = 0;
+	uint32_t rsrc2      = 0;
+};
+void ShadowNoteFgPass(uint32_t ctx, const NativeFgPass& pass);
+bool ShadowTakeFgPassDone(uint32_t ctx);
 
 // Direct scan-out flips (KYTY_DIRECT_PRESENT=1; off unless set, for now). On the PS5 a flip does no GPU
 // work: the title's release has written the frame, and the kernel queues the buffer itself to the display

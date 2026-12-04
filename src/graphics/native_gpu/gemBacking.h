@@ -194,6 +194,60 @@ public:
 		return on;
 	}
 
+	// Batch page-table update waits across multi-op mapping batches (KYTY_AMM_VA_BATCH, default ON).
+	static bool VaBatchSyncWanted() {
+		static const bool on = [] {
+			const char* v = std::getenv("KYTY_AMM_VA_BATCH");
+			return v == nullptr || v[0] != '0';
+		}();
+		return on;
+	}
+
+	// Defers end-of-call WaitVaUpdates() inside VaSync::~VaSync() on the current thread until the
+	// outermost DeferVaSync scope ends, coalescing many individual AMM/batch page-table waits into
+	// a single DRM timeline syncobj wait at the highest timeline point recorded by the batch.
+	class DeferVaSync {
+	public:
+		explicit DeferVaSync(const GemBacking* g): m_gem(VaBatchSyncWanted() ? g : nullptr) {
+			if (m_gem != nullptr) {
+				auto& s = DeferredVa();
+				if (s.depth == 0) {
+					s.gem   = m_gem;
+					s.point = 0;
+					s.depth = 1;
+					m_owner = true;
+				} else if (s.gem == m_gem) {
+					s.depth++;
+					m_nested = true;
+				}
+			}
+		}
+		~DeferVaSync() { Flush(); }
+		void Flush() {
+			if (m_owner) {
+				auto&          s     = DeferredVa();
+				const uint64_t point = s.point;
+				s.depth              = 0;
+				s.point              = 0;
+				s.gem                = nullptr;
+				m_owner              = false;
+				if (point != 0) {
+					m_gem->WaitVaUpdates(50, point);
+				}
+			} else if (m_nested) {
+				DeferredVa().depth--;
+				m_nested = false;
+			}
+		}
+		DeferVaSync(const DeferVaSync&)            = delete;
+		DeferVaSync& operator=(const DeferVaSync&) = delete;
+
+	private:
+		const GemBacking* m_gem    = nullptr;
+		bool              m_owner  = false;
+		bool              m_nested = false;
+	};
+
 	// True once PromoteBackingAtAlloc ran out of RAM: the game no longer runs in the PS5 mode.
 	[[nodiscard]] bool AllocFailed() const { return m_alloc_failed.load(std::memory_order_acquire); }
 
@@ -1763,6 +1817,16 @@ private:
 	// lock, so the call still returns once its own updates (and the ones before them) are in the page tables, while
 	// other mapping calls and the submission path, which take m_lock too, need not stand behind the GPU's update. An
 	// explicit Finish() mid-call, before more work under the lock, still waits holding it.
+	struct DeferredVaState {
+		const GemBacking* gem   = nullptr;
+		uint64_t          point = 0;
+		uint32_t          depth = 0;
+	};
+	static DeferredVaState& DeferredVa() {
+		thread_local DeferredVaState state {};
+		return state;
+	}
+
 	struct VaSync {
 		const GemBacking&             g;
 		const uint64_t                start;
@@ -1774,8 +1838,21 @@ private:
 		~VaSync() { Finish(true); }
 		void Finish(bool release = false) {
 			if (on && g.m_va_point != start) {
+				const uint64_t point = g.m_va_point;
+				if (release) {
+					auto& d = DeferredVa();
+					if (d.depth != 0 && d.gem == &g) {
+						if (point > d.point) {
+							d.point = point;
+						}
+						if (lock != nullptr && lock->owns_lock()) {
+							lock->unlock();
+						}
+						on = false;
+						return;
+					}
+				}
 				if (release && lock != nullptr && lock->owns_lock()) {
-					const uint64_t point = g.m_va_point;
 					lock->unlock();
 					g.WaitVaUpdates(50, point);
 				} else {
