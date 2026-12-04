@@ -1509,20 +1509,46 @@ struct FgPacingStats {
 	std::atomic<uint64_t> real_gap1 {0};
 	std::atomic<uint64_t> real_gap2 {0};
 	std::atomic<uint64_t> real_gap3p {0};
+	std::atomic<uint64_t> eop_sum_us {0};
+	std::atomic<uint64_t> eop_cnt {0};
+	std::atomic<uint64_t> eop_over34 {0};
+	std::atomic<uint64_t> eop_max_us {0};
+	std::atomic<uint64_t> prep_sum_us {0};
+	std::atomic<uint64_t> prep_cnt {0};
+	std::atomic<uint64_t> prep_over5 {0};
+	std::atomic<uint64_t> prep_max_us {0};
+	std::atomic<uint64_t> last_eop_us {0};
 	uint64_t              last_shown_vblank {0};
 	uint64_t              last_real_vblank {0};
 };
 FgPacingStats g_fg_stats;
 
+static void AtomicMax(std::atomic<uint64_t>& dst, uint64_t v) {
+	uint64_t cur = dst.load(std::memory_order_relaxed);
+	while (v > cur && !dst.compare_exchange_weak(cur, v, std::memory_order_relaxed)) {
+	}
+}
+
 void LogFgSummary(const char* tag) {
 	if (!FrameGenFlips() || g_fg_stats.shown_real.load(std::memory_order_relaxed) == 0) {
 		return;
 	}
+	const uint64_t eop_n    = g_fg_stats.eop_cnt.exchange(0, std::memory_order_relaxed);
+	const uint64_t eop_sum  = g_fg_stats.eop_sum_us.exchange(0, std::memory_order_relaxed);
+	const uint64_t eop_o34  = g_fg_stats.eop_over34.exchange(0, std::memory_order_relaxed);
+	const uint64_t eop_max  = g_fg_stats.eop_max_us.exchange(0, std::memory_order_relaxed);
+	const uint64_t prep_n   = g_fg_stats.prep_cnt.exchange(0, std::memory_order_relaxed);
+	const uint64_t prep_sum = g_fg_stats.prep_sum_us.exchange(0, std::memory_order_relaxed);
+	const uint64_t prep_o5  = g_fg_stats.prep_over5.exchange(0, std::memory_order_relaxed);
+	const uint64_t prep_max = g_fg_stats.prep_max_us.exchange(0, std::memory_order_relaxed);
+	const double   eop_avg  = eop_n != 0 ? (static_cast<double>(eop_sum) / static_cast<double>(eop_n)) * 1e-3 : 0.0;
+	const double   prep_avg = prep_n != 0 ? (static_cast<double>(prep_sum) / static_cast<double>(prep_n)) * 1e-3 : 0.0;
 	std::fprintf(
 	    stderr,
 	    "frame gen %s: shown real=%" PRIu64 " gen=%" PRIu64 " (all_gaps 1v=%" PRIu64 " 2v=%" PRIu64 " 3v+=%" PRIu64
 	    "; real_gaps 1v=%" PRIu64 " 2v=%" PRIu64 " 3v+=%" PRIu64 ") inline(sched=%" PRIu64 " eop=%" PRIu64 " miss=%" PRIu64
-	    " skip_seq=%" PRIu64 " cut=%" PRIu64 ") flips(host=%" PRIu64 "/%" PRIu64 " cpu=%" PRIu64 " refused=%" PRIu64 " dropped=%" PRIu64 ")\n",
+	    " skip_seq=%" PRIu64 " cut=%" PRIu64 ") flips(host=%" PRIu64 "/%" PRIu64 " cpu=%" PRIu64 " refused=%" PRIu64 " dropped=%" PRIu64
+	    ") eop_ms(avg=%.2f max=%.2f >34=%" PRIu64 ") prep_ms(avg=%.2f max=%.2f >5=%" PRIu64 ")\n",
 	    tag, g_fg_stats.shown_real.load(std::memory_order_relaxed), g_fg_stats.shown_gen.load(std::memory_order_relaxed),
 	    g_fg_stats.all_gap1.load(std::memory_order_relaxed), g_fg_stats.all_gap2.load(std::memory_order_relaxed),
 	    g_fg_stats.all_gap3p.load(std::memory_order_relaxed), g_fg_stats.real_gap1.load(std::memory_order_relaxed),
@@ -1531,7 +1557,8 @@ void LogFgSummary(const char* tag) {
 	    g_fg_stats.eop_miss.load(std::memory_order_relaxed), g_fg_stats.inline_skip_seq.load(std::memory_order_relaxed),
 	    g_fg_stats.inline_cut.load(std::memory_order_relaxed), g_fg_stats.host_fg_ok.load(std::memory_order_relaxed),
 	    g_fg_stats.host_fg_fail.load(std::memory_order_relaxed), g_fg_stats.cpu_reserved.load(std::memory_order_relaxed),
-	    g_fg_stats.cpu_refused.load(std::memory_order_relaxed), g_fg_stats.cpu_dropped.load(std::memory_order_relaxed));
+	    g_fg_stats.cpu_refused.load(std::memory_order_relaxed), g_fg_stats.cpu_dropped.load(std::memory_order_relaxed),
+	    eop_avg, static_cast<double>(eop_max) * 1e-3, eop_o34, prep_avg, static_cast<double>(prep_max) * 1e-3, prep_o5);
 }
 
 bool InlineFgActive() {
@@ -2122,6 +2149,15 @@ void FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 		const auto prepare_t0 = std::chrono::steady_clock::now();
 		frame = &m_presenter.PrepareFrame(buffer, source_info, video_out_format, headset);
 		const double prepare_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - prepare_t0).count();
+		if (FrameGenFlips() && !headset) {
+			const auto prep_us = static_cast<uint64_t>(prepare_s * 1e6);
+			g_fg_stats.prep_sum_us.fetch_add(prep_us, std::memory_order_relaxed);
+			g_fg_stats.prep_cnt.fetch_add(1, std::memory_order_relaxed);
+			if (prep_us > 5000u) {
+				g_fg_stats.prep_over5.fetch_add(1, std::memory_order_relaxed);
+			}
+			AtomicMax(g_fg_stats.prep_max_us, prep_us);
+		}
 		Graphics::NativeGpu::ShadowFlipStats(prepare_s);
 		if (LogFlips()) {
 			std::fprintf(stderr, "flip [%.2f] %" PRIu64 ": frame recorded on the CPU in %.2f ms (buffer %d at 0x%llx)\n", FlipLogMs(), request_id,
@@ -2317,6 +2353,21 @@ bool FlipQueue::TakeEopFlip(uint32_t ctx, uint64_t& request_id, InlineFgFlip* fg
 			request->eop_order = ++m_eop_order;
 			request_id         = request->id;
 			if (queue == &m_requests && FrameGenFlips()) {
+				const uint64_t now_us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+				                                                  std::chrono::steady_clock::now().time_since_epoch())
+				                                                  .count());
+				const uint64_t prev_us = g_fg_stats.last_eop_us.exchange(now_us, std::memory_order_relaxed);
+				if (prev_us != 0 && now_us > prev_us) {
+					const uint64_t dt_us = now_us - prev_us;
+					if (dt_us < 200000u) {
+						g_fg_stats.eop_sum_us.fetch_add(dt_us, std::memory_order_relaxed);
+						g_fg_stats.eop_cnt.fetch_add(1, std::memory_order_relaxed);
+						if (dt_us > 34000u) {
+							g_fg_stats.eop_over34.fetch_add(1, std::memory_order_relaxed);
+						}
+						AtomicMax(g_fg_stats.eop_max_us, dt_us);
+					}
+				}
 				const bool inline_done = Graphics::NativeGpu::ShadowTakeFgPassDone(ctx);
 				if (inline_done) {
 					g_fg_stats.eop_done.fetch_add(1, std::memory_order_relaxed);
