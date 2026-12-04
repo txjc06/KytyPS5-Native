@@ -1103,11 +1103,13 @@ public:
 	// (sceVideoOutSubmitEopFlip), 0 when not known: a title may write the flip's RELEASE_MEM itself, into a label of
 	// its own.
 	using DisplayFlipSourceFn = uint64_t (*)(uint32_t ctx);
-	// Inline frame-generation pass emitted right after displayCopy.s on the gfx ring, while the real frame's
-	// depth (HTILE) and velocity (DCC) targets are still untouched and coherent.
+	// Inline frame-generation pass emitted right before the real flip on the gfx ring (after displayCopy.s when
+	// the swapchain has a plain copy, or directly on uncompressed buffers), while depth (HTILE) and velocity (DCC)
+	// targets are still untouched and coherent.
 	struct FgPass {
 		uint64_t shader_va  = 0;
 		uint64_t desc_va    = 0;
+		uint64_t curr_va    = 0;
 		uint64_t out_va     = 0;
 		uint64_t prev_va    = 0;
 		uint64_t out_size   = 0;

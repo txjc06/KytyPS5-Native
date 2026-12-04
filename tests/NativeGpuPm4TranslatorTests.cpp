@@ -7512,6 +7512,74 @@ void TestDisplayCopyInlineFgKeepsTmpRing() {
 	Check(writes_0x218 == 1 && last_0x218 == 0x00100020u,
 	      "emit_display_copy never clobbers or rewrites COMPUTE_TMPRING_SIZE (0x218)");
 	Check(last_0x215 == 0x11u, "COMPUTE_RESOURCE_LIMITS (0x215) restored to title value");
+
+	// Zero-copy inline FG (DisplayCopyMode()==2 on uncompressed swapchain buffers): display_copies is empty,
+	// so only fg_blend.s dispatches (0 displayCopy, 0 ACQUIRE_MEM), curr_va is referenced, and 0x218 stays intact.
+	const auto empty_copies = [](Pm4Translator::DisplayCopy*, size_t) -> size_t { return 0; };
+	const auto direct_fg    = [](uint32_t ctx, Pm4Translator::FgPass* out) -> bool {
+        if (ctx != kCtx) {
+            return false;
+        }
+        out->shader_va  = 0x201fe3000ull;
+        out->desc_va    = 0x201fe4000ull;
+        out->curr_va    = kSource;
+        out->out_va     = 0x2081e0000ull;
+        out->prev_va    = 0x2061f0000ull;
+        out->out_size   = 32ull << 20u;
+        out->scratch_va = 0x201fe0000ull;
+        out->vel_va     = 0xfbb8240000ull;
+        out->depth_va   = 0x105dd80000ull;
+        out->fg_label   = 0;
+        out->width      = 3840;
+        out->height     = 2160;
+        out->rsrc1      = 0xc02c0307u;
+        out->rsrc2      = 0x00000984u;
+        return true;
+    };
+	Pm4Translator t_direct;
+	t_direct.SetNativeLabels(&o, kTrackerVa);
+	t_direct.SetFenceAddress(0x2000001000ull);
+	t_direct.SetPreambleFromStart(true);
+	t_direct.SetDisplayCopies(kCode, empty_copies, nullptr, flip_source, direct_fg);
+	auto r_direct = t_direct.Translate(dcb);
+	Check(r_direct.ok && r_direct.stats.display_copies == 0 && r_direct.fg_passes.size() == 1 &&
+	          r_direct.fg_passes[0].first == kCtx && r_direct.fg_passes[0].second == 0,
+	      "zero-copy inline FG pass emitted without displayCopy");
+	Check(ValidateNativeIb(r_direct.ib, false, nullptr, NativeIbKind::Gfx),
+	      "zero-copy inline FG IB passes gfx validation");
+	bool curr_ref = false;
+	for (const auto& ref: r_direct.refs) {
+		if (ref.addr == kSource && ref.size == (32ull << 20u)) {
+			curr_ref = true;
+		}
+	}
+	Check(curr_ref, "zero-copy inline FG adds curr_va to buffer references");
+	int      d_dispatches = 0, d_writes_0x218 = 0, d_db_meta = 0, d_acquires = 0;
+	uint32_t d_last_0x215 = 0, d_last_0x218 = 0;
+	for (const auto& p: Decode(r_direct.ib)) {
+		if (p.op == IT_DISPATCH_DIRECT) {
+			d_dispatches++;
+		} else if (p.op == IT_EVENT_WRITE && !p.body.empty() && (p.body[0] & 0x3fu) == 0x2cu) {
+			d_db_meta++;
+		} else if (p.op == IT_ACQUIRE_MEM) {
+			d_acquires++;
+		} else if (p.op == IT_SET_SH_REG && p.body.size() >= 2) {
+			const uint32_t base = p.body[0];
+			for (size_t i = 1; i < p.body.size(); i++) {
+				const uint32_t reg = base + static_cast<uint32_t>(i - 1);
+				if (reg == 0x215u) {
+					d_last_0x215 = p.body[i];
+				} else if (reg == 0x218u) {
+					d_writes_0x218++;
+					d_last_0x218 = p.body[i];
+				}
+			}
+		}
+	}
+	Check(d_dispatches == 1 && d_db_meta == 1 && d_acquires == 0,
+	      "zero-copy inline FG emits 1 dispatch, 1 DB_META flush, and 0 ACQUIRE_MEM");
+	Check(d_writes_0x218 == 1 && d_last_0x218 == 0x00100020u && d_last_0x215 == 0x11u,
+	      "zero-copy inline FG preserves 0x218 and restores 0x215");
 }
 
 int main() {

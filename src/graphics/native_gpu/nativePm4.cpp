@@ -5482,17 +5482,20 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 		const uint64_t wanted   = reserved != 0 ? reserved : label;
 		const auto     copy     =
 		    std::find_if(display_copies.begin(), display_copies.end(), [&](const DisplayCopy& c) { return c.label == wanted; });
-		if (copy == display_copies.end()) {
-			NoteOnce(46, "a flip of a buffer without a plain copy");
+		const bool run_copy = copy != display_copies.end();
+		FgPass     fg {};
+		const bool run_fg = !m_compute_ring && m_display_fg_pass != nullptr && m_display_fg_pass(ctx, &fg) &&
+		                    fg.shader_va != 0 && fg.desc_va != 0 && fg.width != 0 && fg.height != 0;
+		if (!run_copy && !run_fg) {
+			if (!display_copies.empty()) {
+				NoteOnce(46, "a flip of a buffer without a plain copy");
+			}
 			return;
 		}
 		if (cond.active || (!m_compute_ring && m_fence_va == 0)) {
 			NoteOnce(48, "a flip inside a COND_EXEC range or without a barrier: the buffer's plain copy is not filled");
 			return;
 		}
-		FgPass     fg {};
-		const bool run_fg = !m_compute_ring && m_display_fg_pass != nullptr && m_display_fg_pass(ctx, &fg) &&
-		                    fg.shader_va != 0 && fg.desc_va != 0 && fg.width != 0 && fg.height != 0;
 		// On the gfx ring the title's draws into the buffer, and their DCC, leave the color caches before the texture
 		// unit reads them: FLUSH_AND_INV_CB_META (and DB_META when inline FG reads depth HTILE), then the barrier
 		// (CACHE_FLUSH_AND_INV_TS at the end of the pipe, waited for). A flip from a compute queue comes after the
@@ -5516,23 +5519,27 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 		// Leave COMPUTE_TMPRING_SIZE (0x218) untouched: neither pass uses scratch memory.
 		set(0x215u, {0u, PatchSh(0x216u, 0xffffffffu), PatchSh(0x217u, 0xffffffffu)});
 		set(0x219u, {PatchSh(0x219u, 0xffffffffu), PatchSh(0x21Au, 0xffffffffu)});
-		set(0x20Cu, {static_cast<uint32_t>(m_display_copy_shader >> 8u), static_cast<uint32_t>(m_display_copy_shader >> 40u)}); // PGM_LO/HI
-		// RSRC1: 8 VGPRs, 32 SGPRs, denorms, DX10_CLAMP, MEM_ORDERED. RSRC2: four user SGPRs (the descriptors, the
-		// source's DCC dwords), then the group's x and y; the thread's x and y in v0 and v1.
-		set(0x212u, {1u | (3u << 6u) | (0xc0u << 12u) | (1u << 21u) | (1u << 30u), (4u << 1u) | (1u << 7u) | (1u << 8u) | (1u << 11u)});
-		set(0x228u, {0u});
-		set(0x204u, {0u, 0u, 0u, 8u, 8u, 1u}); // START_X..Z, NUM_THREAD_X..Z
-		set(0x240u, {static_cast<uint32_t>(copy->table), static_cast<uint32_t>(copy->table >> 32u), copy->dcc6, copy->dcc7}); // USER_DATA_0..3
-		body.push_back(Pkt3(IT_DISPATCH_DIRECT, 4, true));
-		// COMPUTE_SHADER_EN, FORCE_START_AT_0, ORDER_MODE.
-		body.insert(body.end(), {(copy->width + 7u) / 8u, (copy->height + 7u) / 8u, 1u, 1u | (1u << 2u) | (1u << 6u)});
+		if (run_copy) {
+			set(0x20Cu, {static_cast<uint32_t>(m_display_copy_shader >> 8u), static_cast<uint32_t>(m_display_copy_shader >> 40u)}); // PGM_LO/HI
+			// RSRC1: 8 VGPRs, 32 SGPRs, denorms, DX10_CLAMP, MEM_ORDERED. RSRC2: four user SGPRs (the descriptors, the
+			// source's DCC dwords), then the group's x and y; the thread's x and y in v0 and v1.
+			set(0x212u, {1u | (3u << 6u) | (0xc0u << 12u) | (1u << 21u) | (1u << 30u), (4u << 1u) | (1u << 7u) | (1u << 8u) | (1u << 11u)});
+			set(0x228u, {0u});
+			set(0x204u, {0u, 0u, 0u, 8u, 8u, 1u}); // START_X..Z, NUM_THREAD_X..Z
+			set(0x240u, {static_cast<uint32_t>(copy->table), static_cast<uint32_t>(copy->table >> 32u), copy->dcc6, copy->dcc7}); // USER_DATA_0..3
+			body.push_back(Pkt3(IT_DISPATCH_DIRECT, 4, true));
+			// COMPUTE_SHADER_EN, FORCE_START_AT_0, ORDER_MODE.
+			body.insert(body.end(), {(copy->width + 7u) / 8u, (copy->height + 7u) / 8u, 1u, 1u | (1u << 2u) | (1u << 6u)});
+		}
 		if (run_fg) {
-			// Wait for displayCopy.s compute stores to land in GL2, then invalidate only L0/L1/scalar caches
-			// (no GL2_INV/WB or full EOP pipe drain) so plain[curr] stays warm in GL2 for fg_blend.s.
-			body.push_back(Pkt3(IT_EVENT_WRITE, 1, false));
-			body.push_back(0x7u | (4u << 8u)); // CS_PARTIAL_FLUSH
-			body.push_back(Pkt3(IT_ACQUIRE_MEM, 7, false));
-			body.insert(body.end(), {0u, 0xffffffffu, 0xffffffu, 0u, 0u, 0xau, 0x200u | 0x100u | 0x80u}); // GL1_INV | GLV_INV | GLK_INV
+			if (run_copy) {
+				// Wait for displayCopy.s compute stores to land in GL2, then invalidate only L0/L1/scalar caches
+				// (no GL2_INV/WB or full EOP pipe drain) so plain[curr] stays warm in GL2 for fg_blend.s.
+				body.push_back(Pkt3(IT_EVENT_WRITE, 1, false));
+				body.push_back(0x7u | (4u << 8u)); // CS_PARTIAL_FLUSH
+				body.push_back(Pkt3(IT_ACQUIRE_MEM, 7, false));
+				body.insert(body.end(), {0u, 0xffffffffu, 0xffffffu, 0u, 0u, 0xau, 0x200u | 0x100u | 0x80u}); // GL1_INV | GLV_INV | GLK_INV
+			}
 			set(0x20Cu, {static_cast<uint32_t>(fg.shader_va >> 8u), static_cast<uint32_t>(fg.shader_va >> 40u)});
 			set(0x212u, {fg.rsrc1, fg.rsrc2});
 			set(0x228u, {0u});
@@ -5555,12 +5562,20 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 				EmitSet(body, IT_SET_SH_REG, off, PatchSh(off, reg(sh, off)), true);
 			}
 		}
-		add_ref(copy->source, copy->size, false);
-		if (copy->dcc != 0) {
-			add_ref(copy->dcc, copy->meta_size, false);
+		if (run_copy) {
+			add_ref(copy->source, copy->size, false);
+			if (copy->dcc != 0) {
+				add_ref(copy->dcc, copy->meta_size, false);
+			}
+			add_ref(copy->plain, copy->size, false);
+			r.display_copies.push_back(ctx);
+			stats.display_copies++;
+			NoteOnce(45, "video-out buffer copied to its plain buffer before a flip");
 		}
-		add_ref(copy->plain, copy->size, false);
 		if (run_fg) {
+			if (!run_copy && fg.curr_va != 0) {
+				add_ref(fg.curr_va, fg.out_size, false);
+			}
 			add_ref(fg.out_va, fg.out_size, false);
 			add_ref(fg.prev_va, fg.out_size, false);
 			add_ref(fg.scratch_va, 0x20000u, false);
@@ -5572,10 +5587,7 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 			}
 			r.fg_passes.emplace_back(ctx, fg.fg_label);
 		}
-		r.display_copies.push_back(ctx);
-		stats.display_copies++;
 		seg_effects = true;
-		NoteOnce(45, "video-out buffer copied to its plain buffer before a flip");
 	};
 	while (dw < dcb.size()) {
 		if (cond.active && (!cond_clean() || (dw >= cond.end && (dw != cond.end || !cond_close())))) {
@@ -5591,7 +5603,7 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 		// label with a kernel interrupt context, bit 27). Its plain copy is filled first, in packets of their own.
 		if ((dcb[dw] >> 30u) == 3u && ((dcb[dw] >> 8u) & 0xffu) == IT_RELEASE_MEM && ((dcb[dw] >> 16u) & 0x3fffu) >= 6u && dw + 8u <= dcb.size() &&
 		    (dcb[dw + 7u] & (1u << 27u)) != 0) {
-			if (!display_copies.empty()) {
+			if (!display_copies.empty() || (!m_compute_ring && m_display_fg_pass != nullptr)) {
 				emit_display_copy(static_cast<uint64_t>(dcb[dw + 3u]) | (static_cast<uint64_t>(dcb[dw + 4u]) << 32u), dcb[dw + 7u] & 0x0fffffffu);
 			}
 			if (m_draw_log) {

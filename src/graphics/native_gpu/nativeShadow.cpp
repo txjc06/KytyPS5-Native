@@ -2510,6 +2510,7 @@ public:
 		slot.ctx             = ctx;
 		slot.pass.shader_va  = p.shader_va;
 		slot.pass.desc_va    = p.desc_va;
+		slot.pass.curr_va    = p.curr_va;
 		slot.pass.out_va     = p.out_va;
 		slot.pass.prev_va    = p.prev_va;
 		slot.pass.out_size   = p.out_size;

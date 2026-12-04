@@ -1669,14 +1669,18 @@ void TryScheduleInlineFg(VideoOutConfig& port, int index, uint32_t ctx) {
 		fg_label   = reinterpret_cast<uint64_t>(&port.labels[static_cast<size_t>(fg_idx)]);
 	}
 
+	const bool     compressed = group.category == VIDEO_OUT_BUFFER_ATTRIBUTE_CATEGORY_COMPRESSED &&
+	                            (buf_curr.metadata_address != 0 || buf_prev.metadata_address != 0);
 	const uint64_t curr_plain = Graphics::NativeGpu::ShadowDisplayPlainAddress(curr_label);
 	const uint64_t prev_plain = Graphics::NativeGpu::ShadowDisplayPlainAddress(prev_label);
-	if (curr_plain == 0 || prev_plain == 0) {
+	if (compressed && (curr_plain == 0 || prev_plain == 0)) {
 		return;
 	}
+	const uint64_t curr_va  = curr_plain != 0 ? curr_plain : buf_curr.data_address;
+	const uint64_t prev_va  = prev_plain != 0 ? prev_plain : buf_prev.data_address;
 	const uint64_t fg_plain = Graphics::NativeGpu::ShadowDisplayPlainAddress(fg_label);
 	const uint64_t out_va   = fg_plain != 0 ? fg_plain : buf_fg.data_address;
-	if (out_va == 0) {
+	if (curr_va == 0 || prev_va == 0 || out_va == 0) {
 		return;
 	}
 
@@ -1717,8 +1721,8 @@ void TryScheduleInlineFg(VideoOutConfig& port, int index, uint32_t ctx) {
 	const uint64_t               desc_va = fg_buf_va + kFgDescRingOffset + 0x200ull * (s_desc_seq.fetch_add(1, std::memory_order_relaxed) & 7u);
 	auto*                        dt      = reinterpret_cast<volatile uint32_t*>(desc_va);
 
-	FillFgSwapTsharp(dt + 0, curr_plain, width, height, img_fmt, tile_mode);
-	FillFgSwapTsharp(dt + 8, prev_plain, width, height, img_fmt, tile_mode);
+	FillFgSwapTsharp(dt + 0, curr_va, width, height, img_fmt, tile_mode);
+	FillFgSwapTsharp(dt + 8, prev_va, width, height, img_fmt, tile_mode);
 	FillFgSwapTsharp(dt + 16, out_va, width, height, img_fmt, tile_mode);
 	for (int j = 0; j < 8; j++) {
 		dt[24 + j] = h.vel_td[j];
@@ -1740,21 +1744,21 @@ void TryScheduleInlineFg(VideoOutConfig& port, int index, uint32_t ctx) {
 	dt[33] = vel_h;
 	dt[34] = vel_ok;
 	dt[35] = width - 1u;
-	// +0x90: max_y, hud_tl_x, hud_tl_y, hud_tr_x (tight TL bar only; corners handled by bilinear temporal guard)
+	// +0x90: max_y, hud_tl_x, hud_tl_y, hud_tr_x
 	dt[36] = height - 1u;
-	dt[37] = (width * 440u) / 3840u;
-	dt[38] = (height * 140u) / 2160u;
-	dt[39] = width;
+	dt[37] = (width * 1040u) / 3840u;
+	dt[38] = (height * 240u) / 2160u;
+	dt[39] = (width * 2760u) / 3840u;
 	// +0xa0: IEEE-754 bits of 1/out_w, 1/out_h, 0.5*out_w, 0.5*out_h
 	dt[40] = std::bit_cast<uint32_t>(1.0f / static_cast<float>(width));
 	dt[41] = std::bit_cast<uint32_t>(1.0f / static_cast<float>(height));
 	dt[42] = std::bit_cast<uint32_t>(0.5f * static_cast<float>(width));
 	dt[43] = std::bit_cast<uint32_t>(0.5f * static_cast<float>(height));
-	// +0xb0: hud_tr_y, hud_mm_x, hud_mm_y, hud_br_x (disabled: bilinear temporal guard locks HUD without freezing road)
-	dt[44] = 0u;
-	dt[45] = 0u;
-	dt[46] = height;
-	dt[47] = width;
+	// +0xb0: hud_tr_y, hud_mm_x, hud_mm_y, hud_br_x
+	dt[44] = (height * 280u) / 2160u;
+	dt[45] = (width * 880u) / 3840u;
+	dt[46] = (height * 1520u) / 2160u;
+	dt[47] = (width * 2920u) / 3840u;
 	// +0xc0: depth T# + +0xe0..+0x10c: static camera reprojection S (4x3)
 	uint32_t dep_ok = 0u;
 	if (vel_ok != 0u && h.dep_td[0] != 0u && width == h.out_w && height == h.out_h) {
@@ -1787,11 +1791,11 @@ void TryScheduleInlineFg(VideoOutConfig& port, int index, uint32_t ctx) {
 	dt[69] = 0x00000000u;
 	dt[70] = 0x00500000u;
 	dt[71] = 0x00000000u;
-	// +0x120: hud_br_y, hud_bc_x0, hud_bc_x1, hud_bc_y (tight bottom-center PerfHUD strip)
-	dt[72] = height;
-	dt[73] = (width * 1540u) / 3840u;
-	dt[74] = (width * 2300u) / 3840u;
-	dt[75] = (height * 2020u) / 2160u;
+	// +0x120: hud_br_y, hud_bc_x0, hud_bc_x1, hud_bc_y
+	dt[72] = (height * 1520u) / 2160u;
+	dt[73] = (width * 1040u) / 3840u;
+	dt[74] = (width * 2800u) / 3840u;
+	dt[75] = (height * 1900u) / 2160u;
 	// +0x130: ret_x0, ret_y0, 0, 0
 	dt[76] = (width >> 1u) - 24u;
 	dt[77] = (height >> 1u) - 24u;
@@ -1812,8 +1816,9 @@ void TryScheduleInlineFg(VideoOutConfig& port, int index, uint32_t ctx) {
 	Graphics::NativeGpu::NativeFgPass pass {};
 	pass.shader_va  = h.shader_va;
 	pass.desc_va    = desc_va;
+	pass.curr_va    = curr_va;
 	pass.out_va     = out_va;
-	pass.prev_va    = prev_plain;
+	pass.prev_va    = prev_va;
 	pass.out_size   = out_size;
 	pass.scratch_va = fg_buf_va + kFgScratchOffset;
 	pass.vel_va     = vel_ok != 0u ? TsharpBaseVa(h.vel_td) : 0;
@@ -1827,8 +1832,9 @@ void TryScheduleInlineFg(VideoOutConfig& port, int index, uint32_t ctx) {
 
 	static std::atomic<bool> s_logged {false};
 	if (!s_logged.exchange(true, std::memory_order_relaxed)) {
-		std::fprintf(stderr, "frame gen: inline gfx-ring dispatch active (%ux%u, fmt 0x%x, out %s, %s)\n", width, height, img_fmt,
-		             fg_plain != 0 ? "plain" : "direct", HostInlineFgFlipEnabled() ? "host-flip" : "guest-poll");
+		std::fprintf(stderr, "frame gen: inline gfx-ring dispatch active (%ux%u, fmt 0x%x, src %s, out %s, %s)\n", width, height, img_fmt,
+		             curr_plain != 0 ? "plain" : "direct", fg_plain != 0 ? "plain" : "direct",
+		             HostInlineFgFlipEnabled() ? "host-flip" : "guest-poll");
 	}
 }
 
