@@ -366,11 +366,16 @@ void TestSmoothMouseCurveAndMultiKeyDriveMode() {
 	Check(g_drive_mode && host_lstick == std::array {0, 128},
 	      "auto DriveMode on vehicle entry did not release W cleanly while keeping A steering held");
 	ApplyHostSource(static_cast<uint32_t>(SDLK_W), DriveModeOverrideKey(SDLK_W), true);
-	Check(host_triggers[1] == 255, "W in DriveMode did not assert R2 gas");
+	ApplyHostSource(SOURCE_MOUSE_BUTTON_TAG | SDL_BUTTON_LEFT,
+	                DriveModeOverrideMouseButton(SDL_BUTTON_LEFT), true);
+	Check(host_triggers[1] == 255 && (host_buttons & PAD_BUTTON_R1) != 0 &&
+	          (host_buttons & PAD_BUTTON_L1) == 0,
+	      "DriveMode did not map W->R2 gas and LMB->R1 drive-by fire");
 	HostInputSetAutoDriveMode(false);
 	WaitAt(1510);
-	Check(!g_drive_mode && host_triggers[1] == 0 && host_lstick == std::array {0, 128},
-	      "auto DriveMode on vehicle exit left R2 stuck or dropped A");
+	Check(!g_drive_mode && host_triggers[1] == 0 && (host_buttons & PAD_BUTTON_R1) == 0 &&
+	          host_lstick == std::array {0, 128},
+	      "auto DriveMode on vehicle exit left R2/R1 stuck or dropped A");
 	ReleaseAllHostInputs();
 	Check(host_lstick == std::array {128, 128} && host_buttons == 0,
 	      "ReleaseAllHostInputs left state stuck");

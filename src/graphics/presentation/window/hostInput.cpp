@@ -567,7 +567,7 @@ std::size_t DriveModeOverrideKey(int key_code) {
 }
 
 std::size_t DriveModeOverrideMouseButton(uint8_t mouse_button) {
-	return mouse_button == SDL_BUTTON_LEFT ? ControlFromName("L1") : INVALID_CONTROL;
+	return mouse_button == SDL_BUTTON_LEFT ? ControlFromName("R1") : INVALID_CONTROL;
 }
 
 bool ControlIsHeld(std::size_t control) {
@@ -642,7 +642,7 @@ void SetDriveMode(bool enabled) {
 		ReleaseHostSource(sid);
 	}
 	g_drive_mode = enabled;
-	LOGF("Drive mode (W/S=R2/L2, LMB=L1): %s\n", g_drive_mode ? "enabled" : "disabled");
+	LOGF("Drive mode (W/S=R2/L2, LMB=R1): %s\n", g_drive_mode ? "enabled" : "disabled");
 }
 
 void ToggleDriveMode() {
