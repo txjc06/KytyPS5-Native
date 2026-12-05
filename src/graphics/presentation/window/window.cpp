@@ -612,6 +612,9 @@ void WindowContext::ProcessEvent(double time_s) {
 			mb.motion_y          = 0;
 			mb.timestamp_seconds = time_s;
 
+			if (!mb.touch) {
+				HostInputMouseWheel(event->wheel.y);
+			}
 			GameEventMouse(mb);
 
 			break;

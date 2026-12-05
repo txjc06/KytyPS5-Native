@@ -16,6 +16,10 @@ void Check(bool condition, const char* message) {
 std::array<Sint16, 2> physical_stick {};
 std::array<int, 2>    guest_stick {128, 128};
 uint32_t              guest_buttons = 0;
+uint32_t              host_buttons  = 0;
+std::array<int, 2>    host_rstick {128, 128};
+std::array<int, 2>    host_lstick {128, 128};
+std::array<int, 2>    host_triggers {0, 0};
 bool                  guest_touch   = false;
 Uint64                now           = 1000;
 Sint32                wait_timeout  = 0;
@@ -77,11 +81,19 @@ namespace Libs::Controller {
 void SetButton(int id, uint32_t button, bool down) {
 	if (id == 1) {
 		guest_buttons = down ? guest_buttons | button : guest_buttons & ~button;
+	} else if (id == HOST_INPUT_CONTROLLER_ID) {
+		host_buttons = down ? host_buttons | button : host_buttons & ~button;
 	}
 }
 void SetAxis(int id, Axis axis, int value) {
 	if (id == 1 && (axis == Axis::LeftX || axis == Axis::LeftY)) {
 		guest_stick[axis == Axis::LeftY ? 1 : 0] = value;
+	} else if (id == HOST_INPUT_CONTROLLER_ID) {
+		if (axis == Axis::LeftX || axis == Axis::LeftY) {
+			host_lstick[axis == Axis::LeftY ? 1 : 0] = value;
+		} else if (axis == Axis::TriggerLeft || axis == Axis::TriggerRight) {
+			host_triggers[axis == Axis::TriggerRight ? 1 : 0] = value;
+		}
 	}
 }
 void SetTouchPad(int id, int finger, bool down, float x, float y, bool click) {
@@ -92,7 +104,11 @@ void SetTouchPad(int id, int finger, bool down, float x, float y, bool click) {
 		host_touches.push_back({down, x, y, click});
 	}
 }
-void SetRightStick(int, int, int) {}
+void SetRightStick(int id, int x, int y) {
+	if (id == HOST_INPUT_CONTROLLER_ID) {
+		host_rstick = {x, y};
+	}
+}
 void ToggleGyroEmulation(int) {}
 void CycleSetting(Setting) {}
 } // namespace Libs::Controller
@@ -252,6 +268,100 @@ void TestDisabledMappingTabs() {
 	          mapped.PadControl(south) == ControlFromName("Circle"),
 	      "explicit mappings no longer override defaults");
 }
+
+void TestSmoothMouseCurveAndMultiKeyDriveMode() {
+	// 1. Velocity-to-stick curve: gentle start just above deadzone (not 50% jump), monotonic, clamps, stops cleanly.
+	const auto idle  = MapMouseVelocityToStick(0.0, 0.0, 1.0, 22.0, 0.75);
+	const auto tiny  = MapMouseVelocityToStick(40.0, 0.0, 1.0, 22.0, 0.75);
+	const auto med   = MapMouseVelocityToStick(400.0, 0.0, 1.0, 22.0, 0.75);
+	const auto flick = MapMouseVelocityToStick(1500.0, 0.0, 1.0, 22.0, 0.75);
+	Check(idle == std::array {128, 128}, "zero mouse velocity did not center stick");
+	Check(tiny[0] > 128 + 22 && tiny[0] < 128 + 45 && tiny[1] == 128,
+	      "tiny mouse movement jumped too high or stayed inside deadzone");
+	Check(med[0] > tiny[0] && med[0] < flick[0] && flick[0] == 255,
+	      "mouse velocity curve is not monotonic up to full deflection");
+
+	// Reversal snap + gap bridge + stop after MOUSE_MAX_STILL_MS.
+	ResetMouseMotion();
+	host_rstick = {128, 128};
+	StepMouseJoystick(12.0f, 0.0f, 8, 1.0, 22.0, 0.75);
+	Check(host_rstick[0] > 200, "positive flick did not move right stick right");
+	StepMouseJoystick(0.0f, 0.0f, 8, 1.0, 22.0, 0.75);
+	Check(host_rstick[0] > 128, "single 8 ms zero-delta gap snapped stick prematurely to center");
+	StepMouseJoystick(-12.0f, 0.0f, 8, 1.0, 22.0, 0.75);
+	Check(host_rstick[0] < 128, "sharp direction reversal failed to snap immediately past center");
+	for (int i = 0; i < 6; i++) {
+		StepMouseJoystick(0.0f, 0.0f, 8, 1.0, 22.0, 0.75);
+	}
+	Check(host_rstick == std::array {128, 128}, "stick failed to return to center after mouse stopped");
+
+	// 2. Full GTA PC keymap validates cleanly, including multi-key aliases, wheel, and DriveMode.
+	Config::ConfigOptions options;
+	options.keymap = {
+	    "MouseAutoCapture=1",    "MouseSensitivity=1.2",  "MouseDeadzone=22",       "MouseExponent=0.75",
+	    "LeftStickUp=W",         "LeftStickDown=S",       "LeftStickLeft=A",        "LeftStickRight=D",
+	    "R2=Mouse:Left",         "L2=Mouse:Right",        "Cross=Left Shift",       "Cross=Return",
+	    "Square=Space",          "Triangle=F",            "Circle=R",               "Circle=Backspace",
+	    "L1=Tab",                "L1=Mouse:X2",           "R1=Q",                   "R1=Mouse:X1",
+	    "L3=Left Ctrl",          "L3=H",                  "R3=C",                   "R3=Mouse:Middle",
+	    "Options=M",             "Options=P",             "TouchPad=V",             "TouchPadMode=F6",
+	    "Up=Up",                 "Up=Mouse:WheelUp",      "Down=Down",              "Down=Left Alt",
+	    "Down=Mouse:WheelDown",  "Left=Left",             "Left=G",                 "Right=Right",
+	    "Right=E",               "DriveMode=CapsLock",
+	};
+	Config::Load(options);
+	const InputMap gta;
+	Check(gta.Custom() && gta.MouseAutoCapture() && Near(gta.MouseSensitivity(), 1.2f) &&
+	          Near(gta.MouseDeadzone(), 22.0f) && Near(gta.MouseExponent(), 0.75f),
+	      "GTA mouse options failed to parse");
+	Check(gta.FindKey(SDLK_LSHIFT) == ControlFromName("Cross") &&
+	          gta.FindKey(SDLK_RETURN) == ControlFromName("Cross") &&
+	          gta.FindKey(SDLK_R) == ControlFromName("Circle") &&
+	          gta.FindKey(SDLK_BACKSPACE) == ControlFromName("Circle") &&
+	          gta.FindMouseWheel(1) == ControlFromName("Up") &&
+	          gta.FindMouseWheel(-1) == ControlFromName("Down") &&
+	          gta.FindKey(SDLK_CAPSLOCK) == ControlFromName("DriveMode"),
+	      "multi-key aliases, wheel, or DriveMode were dropped");
+
+	// 3. Source-tracked refcounting & DriveMode swap via ApplyHostSource / ToggleDriveMode.
+	Inputs inputs;
+	host_buttons  = 0;
+	host_lstick   = {128, 128};
+	host_triggers = {0, 0};
+	ApplyHostSource(static_cast<uint32_t>(SDLK_LSHIFT), ControlFromName("Cross"), true);
+	ApplyHostSource(static_cast<uint32_t>(SDLK_RETURN), ControlFromName("Cross"), true);
+	Check((host_buttons & PAD_BUTTON_CROSS) != 0, "multi-key press did not assert Cross");
+	ApplyHostSource(static_cast<uint32_t>(SDLK_LSHIFT), ControlFromName("Cross"), false);
+	Check((host_buttons & PAD_BUTTON_CROSS) != 0, "releasing first alias prematurely cleared Cross");
+	ApplyHostSource(static_cast<uint32_t>(SDLK_RETURN), ControlFromName("Cross"), false);
+	Check((host_buttons & PAD_BUTTON_CROSS) == 0, "releasing last alias did not clear Cross");
+
+	// Hold W (walk forward) + A (steer left), toggle DriveMode -> W releases cleanly while A stays held.
+	ApplyHostSource(static_cast<uint32_t>(SDLK_W), ControlFromName("LeftStickUp"), true);
+	ApplyHostSource(static_cast<uint32_t>(SDLK_A), ControlFromName("LeftStickLeft"), true);
+	Check(host_lstick == std::array {0, 0}, "W+A did not set LeftStick to (0, 0)");
+	ToggleDriveMode();
+	Check(g_drive_mode && host_lstick == std::array {0, 128},
+	      "toggling DriveMode did not release W cleanly while keeping A steering held");
+	ApplyHostSource(static_cast<uint32_t>(SDLK_W), DriveModeOverrideKey(SDLK_W), true);
+	Check(host_triggers[1] == 255, "W in DriveMode did not assert R2 gas");
+	ToggleDriveMode();
+	Check(!g_drive_mode && host_triggers[1] == 0 && host_lstick == std::array {0, 128},
+	      "leaving DriveMode left R2 stuck or dropped A");
+	ReleaseAllHostInputs();
+	Check(host_lstick == std::array {128, 128} && host_buttons == 0,
+	      "ReleaseAllHostInputs left state stuck");
+
+	// 4. Wheel pulse expiry.
+	now = 2000;
+	g_wheel_release_ms[0] = now + MOUSE_WHEEL_PULSE_MS;
+	ApplyHostSource(SOURCE_WHEEL_UP, ControlFromName("Up"), true);
+	Check((host_buttons & PAD_BUTTON_UP) != 0, "wheel up pulse did not press Up");
+	Check(PollMouseWheel(2030) == 30 && (host_buttons & PAD_BUTTON_UP) != 0,
+	      "wheel up pulse expired early");
+	Check(PollMouseWheel(2060) == -1 && (host_buttons & PAD_BUTTON_UP) == 0,
+	      "wheel up pulse did not release on deadline");
+}
 } // namespace
 
 int main() {
@@ -267,6 +377,7 @@ int main() {
 	TestTriggerLifecycleReset();
 	TestTouchPadSwipes();
 	TestDisabledMappingTabs();
+	TestSmoothMouseCurveAndMultiKeyDriveMode();
 	Config::Shutdown();
 	return 0;
 }
