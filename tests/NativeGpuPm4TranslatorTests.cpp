@@ -7593,23 +7593,28 @@ void TestPreUiInlineFgAndUiDrawReplay() {
 	constexpr uint64_t kCurr   = 0x1057c00000ull;
 	constexpr uint64_t kPrev   = 0x1055c20000ull;
 	constexpr uint64_t kOut    = 0x0202200000ull;
-	constexpr uint64_t kFgBuf  = 0x0200200000ull;
-	constexpr uint64_t kShVa   = kFgBuf + 0x01fe3000ull;
-	constexpr uint64_t kDescVa = kFgBuf + 0x01fe4000ull;
-	constexpr uint32_t kCtx    = 0x09600007u;
+	constexpr uint64_t kFgBuf       = 0x0200200000ull;
+	constexpr uint64_t kShVa        = kFgBuf + 0x01fe3000ull;
+	constexpr uint64_t kDescVa      = kFgBuf + 0x01fe4000ull;
+	constexpr uint64_t kPreUiDescVa = kDescVa + 0x200ull;
+	constexpr uint32_t kCtx         = 0x09600007u;
 
+	// Load CB0 via an indirect context register table (as libSceAgc does in real titles -> RegWriter::Table)
+	// under CP shadow Load mode to ensure pre-UI detection does not get blocked by stale(kCbColor0Base).
+	std::vector<uint32_t> cb_table = {
+	    0x318u, static_cast<uint32_t>(kCurr >> 8u),
+	    0x390u, static_cast<uint32_t>((kCurr >> 40u) & 0xffu),
+	    0x31cu, 0x00008028u, // RGBA8, DCC off
+	    0x08eu, 0x0000000fu, // CB_TARGET_MASK
+	    0x200u, 0x00700770u, // DB_DEPTH_CONTROL (Z off)
+	};
 	auto set_cx = [](std::vector<uint32_t>& d, uint32_t off, uint32_t val) {
 		d.push_back(Pkt3(IT_SET_CONTEXT_REG, 2, false));
 		d.push_back(off);
 		d.push_back(val);
 	};
 	std::vector<uint32_t> dcb;
-	// Configure CB0 -> kCurr (3840x2160 RGBA8 uncompressed, mask=0xf, Z disabled)
-	set_cx(dcb, 0x318u, static_cast<uint32_t>(kCurr >> 8u));
-	set_cx(dcb, 0x390u, static_cast<uint32_t>((kCurr >> 40u) & 0xffu));
-	set_cx(dcb, 0x31cu, 0x00008028u); // RGBA8, DCC off
-	set_cx(dcb, 0x08eu, 0x0000000fu); // CB_TARGET_MASK
-	set_cx(dcb, 0x200u, 0x00700770u); // DB_DEPTH_CONTROL (Z off)
+	AppendIndirect(dcb, IT_SET_CONTEXT_REG_INDIRECT, cb_table);
 	// Draw 1: opaque 3D tonemap into kCurr (blend ENABLE=0) -> must NOT trigger pre-UI FG
 	set_cx(dcb, 0x1e0u, 0x20010001u);
 	dcb.push_back(Pkt3(IT_DRAW_INDEX_AUTO, 2, false));
@@ -7636,20 +7641,21 @@ void TestPreUiInlineFgAndUiDrawReplay() {
 		if (ctx != kCtx) {
 			return false;
 		}
-		out->shader_va  = kShVa;
-		out->desc_va    = kDescVa;
-		out->curr_va    = kCurr;
-		out->out_va     = kOut;
-		out->prev_va    = kPrev;
-		out->out_size   = 32ull << 20u;
-		out->scratch_va = kFgBuf + 0x01fe0000ull;
-		out->vel_va     = 0xfba4150000ull;
-		out->depth_va   = 0x105ef60000ull;
-		out->fg_label   = 0;
-		out->width      = 3840u;
-		out->height     = 2160u;
-		out->rsrc1      = 0xc02c0307u;
-		out->rsrc2      = 0x00000984u;
+		out->shader_va      = kShVa;
+		out->desc_va        = kDescVa;
+		out->pre_ui_desc_va = kPreUiDescVa;
+		out->curr_va        = kCurr;
+		out->out_va         = kOut;
+		out->prev_va        = kPrev;
+		out->out_size       = 32ull << 20u;
+		out->scratch_va     = kFgBuf + 0x01fe0000ull;
+		out->vel_va         = 0xfba4150000ull;
+		out->depth_va       = 0x105ef60000ull;
+		out->fg_label       = 0;
+		out->width          = 3840u;
+		out->height         = 2160u;
+		out->rsrc1          = 0xc02c0307u;
+		out->rsrc2          = 0x00000984u;
 		return true;
 	};
 
@@ -7657,17 +7663,21 @@ void TestPreUiInlineFgAndUiDrawReplay() {
 	Pm4Translator t;
 	t.SetNativeLabels(&o, kTrackerVa);
 	t.SetFenceAddress(0x2000001000ull);
+	t.SetCpShadow(kTestShadowVa, CpShadowMode::Load);
 	t.SetPreambleFromStart(true);
 	t.SetDisplayCopies(kCode, empty_copies, nullptr, flip_source, direct_fg);
 	auto r = t.Translate(dcb);
 	Check(r.ok && r.fg_passes.size() == 1 && r.fg_passes[0].first == kCtx,
-	      "pre-UI inline FG translates cleanly with 1 FG pass");
+	      "pre-UI inline FG translates cleanly with 1 FG pass (indirect CB0 table under CP shadow Load)");
+	SetCpShadowValidation(kTestShadowVa);
 	Check(ValidateNativeIb(r.ib, false, nullptr, NativeIbKind::Gfx),
 	      "pre-UI inline FG IB passes strict gfx validation");
+	SetCpShadowValidation(0);
 
 	// Walk decoded packets and verify exact ordering:
-	// Draw1(curr) -> fg_blend dispatch -> Draw2(curr) -> Draw3(out, replayed UI) -> CB0 restored to curr.
+	// Draw1(curr) -> fg_blend dispatch (using kPreUiDescVa) -> Draw2(curr) -> Draw3(out, replayed UI) -> CB0 restored to curr.
 	uint32_t cur_lo = 0, cur_hi = 0;
+	uint32_t desc_lo = 0, desc_hi = 0;
 	std::vector<std::pair<std::string, uint64_t>> events;
 	for (const auto& p: Decode(r.ib)) {
 		if (p.op == IT_SET_CONTEXT_REG && p.body.size() >= 2) {
@@ -7680,19 +7690,40 @@ void TestPreUiInlineFgAndUiDrawReplay() {
 					cur_hi = p.body[i];
 				}
 			}
+		} else if (p.op == IT_SET_CONTEXT_REG_INDIRECT && p.body.size() >= 4) {
+			const uint64_t tva  = static_cast<uint64_t>(p.body[0]) | (static_cast<uint64_t>(p.body[1]) << 32u);
+			const auto*    pair = reinterpret_cast<const uint32_t*>(tva);
+			for (uint32_t i = 0; i < p.body[3]; i++) {
+				if (pair[2u * i] == 0x318u) {
+					cur_lo = pair[2u * i + 1u];
+				} else if (pair[2u * i] == 0x390u) {
+					cur_hi = pair[2u * i + 1u];
+				}
+			}
+		} else if (p.op == IT_SET_SH_REG && p.body.size() >= 2) {
+			const uint32_t base = p.body[0];
+			for (size_t i = 1; i < p.body.size(); i++) {
+				const uint32_t reg = base + static_cast<uint32_t>(i - 1);
+				if (reg == 0x240u) {
+					desc_lo = p.body[i];
+				} else if (reg == 0x241u) {
+					desc_hi = p.body[i];
+				}
+			}
 		} else if (p.op == IT_DRAW_INDEX_AUTO) {
 			const uint64_t va = (static_cast<uint64_t>(cur_lo) << 8u) | (static_cast<uint64_t>(cur_hi & 0xffu) << 40u);
 			events.emplace_back("draw", va);
 		} else if (p.op == IT_DISPATCH_DIRECT) {
-			events.emplace_back("fg_dispatch", 0);
+			const uint64_t dva = static_cast<uint64_t>(desc_lo) | (static_cast<uint64_t>(desc_hi) << 32u);
+			events.emplace_back("fg_dispatch", dva);
 		}
 	}
 	Check(events.size() == 4 &&
 	          events[0].first == "draw" && events[0].second == kCurr &&
-	          events[1].first == "fg_dispatch" &&
+	          events[1].first == "fg_dispatch" && events[1].second == kPreUiDescVa &&
 	          events[2].first == "draw" && events[2].second == kCurr &&
 	          events[3].first == "draw" && events[3].second == kOut,
-	      "pre-UI inline FG orders 3D(curr) -> fg_blend -> UI(curr) -> UI(out)");
+	      "pre-UI inline FG orders 3D(curr) -> fg_blend(pre_ui_desc) -> UI(curr) -> UI(out)");
 	const uint64_t final_cb0 = (static_cast<uint64_t>(cur_lo) << 8u) | (static_cast<uint64_t>(cur_hi & 0xffu) << 40u);
 	Check(final_cb0 == kCurr, "pre-UI inline FG restores CB_COLOR0_BASE back to curr_va");
 }

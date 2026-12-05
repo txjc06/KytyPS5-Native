@@ -5571,6 +5571,7 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 	uint32_t pre_fg_ctx        = 0;
 	bool     pre_fg_ready      = false;
 	bool     pre_fg_dispatched = false;
+	uint32_t pre_fg_curr_draws = 0;
 	if (!m_compute_ring && m_display_fg_pass != nullptr && pre_ui_fg_enabled) {
 		for (size_t p = 0; p < dcb.size();) {
 			const uint32_t ph = dcb[p];
@@ -5618,8 +5619,9 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 		set(0x20Cu, {static_cast<uint32_t>(pre_fg.shader_va >> 8u), static_cast<uint32_t>(pre_fg.shader_va >> 40u)});
 		set(0x212u, {pre_fg.rsrc1, pre_fg.rsrc2});
 		set(0x228u, {0u});
+		const uint64_t use_desc = pre_fg.pre_ui_desc_va != 0 ? pre_fg.pre_ui_desc_va : pre_fg.desc_va;
 		set(0x204u, {0u, 0u, 0u, 8u, 8u, 1u});
-		set(0x240u, {static_cast<uint32_t>(pre_fg.desc_va), static_cast<uint32_t>(pre_fg.desc_va >> 32u)});
+		set(0x240u, {static_cast<uint32_t>(use_desc), static_cast<uint32_t>(use_desc >> 32u)});
 		body.push_back(Pkt3(IT_DISPATCH_DIRECT, 4, true));
 		body.insert(body.end(),
 		            {(pre_fg.width + 7u) / 8u, (pre_fg.height + 7u) / 8u, 1u, 1u | (1u << 2u) | (1u << 6u)});
@@ -5659,7 +5661,11 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 		if (!pre_fg_ready || cond.active || m_fence_va == 0) {
 			return false;
 		}
-		if (stale(kCbColor0Base) || stale(kCbColor0BaseExt)) {
+		// libSceAgc loads render-target bases from indirect register tables (RegWriter::Table), so do not
+		// use stale() here: cx already holds the CPU-written swapchain VA; only reject GPU-overwritten slots.
+		if (shadow_load &&
+		    (wcx[kCbColor0Base] == static_cast<uint8_t>(RegWriter::Gpu) ||
+		     wcx[kCbColor0BaseExt] == static_cast<uint8_t>(RegWriter::Gpu))) {
 			return false;
 		}
 		const uint64_t cb0 = (static_cast<uint64_t>(reg(cx, kCbColor0Base)) << 8u) |
@@ -5667,6 +5673,7 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 		if (cb0 != pre_fg.curr_va) {
 			return false;
 		}
+		pre_fg_curr_draws++;
 		const uint32_t info   = reg(cx, kCbColor0Info);
 		const uint32_t mask   = reg(cx, kCbTargetMask);
 		const uint32_t blend0 = reg(cx, kCbBlend0Control);
@@ -5790,6 +5797,14 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 			NoteOnce(45, "video-out buffer copied to its plain buffer before a flip");
 		}
 		if (run_fg) {
+			if (pre_ui_fg_enabled && !run_copy) {
+				if (static std::atomic<bool> logged_fallback {false}; !logged_fallback.exchange(true)) {
+					std::fprintf(stderr,
+					             "native shadow: frame gen pre-UI fallback to flip-time HUD-masked FG "
+					             "(pre_fg_ready=%d curr_draws_in_dcb=%u)\n",
+					             pre_fg_ready ? 1 : 0, pre_fg_curr_draws);
+				}
+			}
 			const uint32_t probe_target = FgUiProbeState::TargetFrame();
 			if (probe_target != 0u && g_fg_ui_probe.done.load(std::memory_order_relaxed) == 0u) {
 				const uint32_t fg_n = g_fg_ui_probe.fg_frames.fetch_add(1, std::memory_order_relaxed) + 1u;

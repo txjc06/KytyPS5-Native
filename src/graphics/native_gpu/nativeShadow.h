@@ -127,9 +127,10 @@ bool ShadowDisplayPlain(uint64_t label, uint32_t ctx, uint64_t* plain);
 uint64_t ShadowDisplayPlainAddress(uint64_t label);
 // Inline frame-generation pass scheduled on a real EOP flip context (executed inside emit_display_copy on the gfx ring).
 struct NativeFgPass {
-	uint64_t shader_va  = 0;
-	uint64_t desc_va    = 0;
-	uint64_t curr_va    = 0;
+	uint64_t shader_va      = 0;
+	uint64_t desc_va        = 0;
+	uint64_t pre_ui_desc_va = 0;
+	uint64_t curr_va        = 0;
 	uint64_t out_va     = 0;
 	uint64_t prev_va    = 0;
 	uint64_t out_size   = 0;

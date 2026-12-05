@@ -1783,8 +1783,12 @@ void TryScheduleInlineFg(VideoOutConfig& port, int index, uint32_t ctx) {
 	const uint64_t out_size                            = plain_info.data.size;
 
 	static std::atomic<uint32_t> s_desc_seq {0};
-	const uint64_t               desc_va = fg_buf_va + kFgDescRingOffset + 0x200ull * (s_desc_seq.fetch_add(1, std::memory_order_relaxed) & 7u);
-	auto*                        dt      = reinterpret_cast<volatile uint32_t*>(desc_va);
+	// Each ring slot holds two 320-byte descriptors (0x400 stride):
+	//   +0x000 (desc_va):        widened HUD freeze masks ON (used if a frame falls back to flip-time post-UI FG)
+	//   +0x200 (pre_ui_desc_va): HUD freeze masks OFF (used ONLY when Pm4Translator intercepts UI pre-UI)
+	const uint64_t               desc_va        = fg_buf_va + kFgDescRingOffset + 0x400ull * (s_desc_seq.fetch_add(1, std::memory_order_relaxed) & 7u);
+	const uint64_t               pre_ui_desc_va = desc_va + 0x200ull;
+	auto*                        dt             = reinterpret_cast<volatile uint32_t*>(desc_va);
 
 	FillFgSwapTsharp(dt + 0, curr_va, width, height, img_fmt, tile_mode);
 	FillFgSwapTsharp(dt + 8, prev_va, width, height, img_fmt, tile_mode);
@@ -1809,29 +1813,21 @@ void TryScheduleInlineFg(VideoOutConfig& port, int index, uint32_t ctx) {
 	dt[33] = vel_h;
 	dt[34] = vel_ok;
 	dt[35] = width - 1u;
-	// Pre-UI direct inline FG (default ON when DisplayCopyMode()==2 and uncompressed): fg_blend.s runs
-	// before GTA VI's 2D UI composite draw and the UI is replayed natively onto out_va, so 0% of the
-	// 3D viewport needs fixed HUD freeze boxes. Escape hatch KYTY_FG_PRE_UI=0 restores fixed HUD masks.
-	static const bool pre_ui_enabled = [] {
-		const char* v = std::getenv("KYTY_FG_PRE_UI");
-		return v == nullptr || v[0] != '0';
-	}();
-	const bool use_pre_ui = pre_ui_enabled && !compressed && curr_plain == 0 && fg_plain == 0;
-	// +0x90: max_y, hud_tl_x, hud_tl_y, hud_tr_x
+	// +0x90: max_y, hud_tl_x, hud_tl_y, hud_tr_x (widened HUD masks always enabled in fallback desc_va)
 	dt[36] = height - 1u;
-	dt[37] = use_pre_ui ? 0u : (width * 1120u) / 3840u;
-	dt[38] = use_pre_ui ? 0u : (height * 560u) / 2160u;
-	dt[39] = use_pre_ui ? width : (width * 2720u) / 3840u;
+	dt[37] = (width * 1120u) / 3840u;
+	dt[38] = (height * 560u) / 2160u;
+	dt[39] = (width * 2720u) / 3840u;
 	// +0xa0: IEEE-754 bits of 1/out_w, 1/out_h, 0.5*out_w, 0.5*out_h
 	dt[40] = std::bit_cast<uint32_t>(1.0f / static_cast<float>(width));
 	dt[41] = std::bit_cast<uint32_t>(1.0f / static_cast<float>(height));
 	dt[42] = std::bit_cast<uint32_t>(0.5f * static_cast<float>(width));
 	dt[43] = std::bit_cast<uint32_t>(0.5f * static_cast<float>(height));
 	// +0xb0: hud_tr_y, hud_mm_x, hud_mm_y, hud_br_x
-	dt[44] = use_pre_ui ? 0u : (height * 520u) / 2160u;
-	dt[45] = use_pre_ui ? 0u : (width * 960u) / 3840u;
-	dt[46] = use_pre_ui ? height : (height * 1160u) / 2160u;
-	dt[47] = use_pre_ui ? width : (width * 2840u) / 3840u;
+	dt[44] = (height * 520u) / 2160u;
+	dt[45] = (width * 960u) / 3840u;
+	dt[46] = (height * 1160u) / 2160u;
+	dt[47] = (width * 2840u) / 3840u;
 	// +0xc0: depth T# + +0xe0..+0x10c: static camera reprojection S (4x3)
 	uint32_t dep_ok = 0u;
 	if (vel_ok != 0u && h.dep_td[0] != 0u && width == h.out_w && height == h.out_h) {
@@ -1864,16 +1860,36 @@ void TryScheduleInlineFg(VideoOutConfig& port, int index, uint32_t ctx) {
 	dt[69] = 0x00000000u;
 	dt[70] = 0x00500000u;
 	dt[71] = 0x00000000u;
-	// +0x120: hud_br_y, hud_bc_x0, hud_bc_x1, hud_bc_y (disabled under pre-UI FG; widened fallback otherwise)
-	dt[72] = use_pre_ui ? height : (height * 1100u) / 2160u;
-	dt[73] = use_pre_ui ? width : (width * 840u) / 3840u;
-	dt[74] = use_pre_ui ? 0u : (width * 3000u) / 3840u;
-	dt[75] = use_pre_ui ? height : (height * 1760u) / 2160u;
+	// +0x120: hud_br_y, hud_bc_x0, hud_bc_x1, hud_bc_y
+	dt[72] = (height * 1100u) / 2160u;
+	dt[73] = (width * 840u) / 3840u;
+	dt[74] = (width * 3000u) / 3840u;
+	dt[75] = (height * 1760u) / 2160u;
 	// +0x130: ret_x0, ret_y0, 0, 0
-	dt[76] = use_pre_ui ? 0x80000000u : ((width >> 1u) - 24u);
-	dt[77] = use_pre_ui ? 0x80000000u : ((height >> 1u) - 24u);
+	dt[76] = (width >> 1u) - 24u;
+	dt[77] = (height >> 1u) - 24u;
 	dt[78] = 0u;
 	dt[79] = 0u;
+
+	// Build pre-UI descriptor (+0x200): identical except all 6 HUD freeze boxes disabled (only used when
+	// Pm4Translator dispatches fg_blend.s BEFORE the 2D UI draw and replays UI cleanly onto out_va).
+	auto* dt_pre = reinterpret_cast<volatile uint32_t*>(pre_ui_desc_va);
+	for (int j = 0; j < 80; j++) {
+		dt_pre[j] = dt[j];
+	}
+	dt_pre[37] = 0u;
+	dt_pre[38] = 0u;
+	dt_pre[39] = width;
+	dt_pre[44] = 0u;
+	dt_pre[45] = 0u;
+	dt_pre[46] = height;
+	dt_pre[47] = width;
+	dt_pre[72] = height;
+	dt_pre[73] = width;
+	dt_pre[74] = 0u;
+	dt_pre[75] = height;
+	dt_pre[76] = 0x80000000u;
+	dt_pre[77] = 0x80000000u;
 
 	std::atomic_thread_fence(std::memory_order_release);
 	{
@@ -1887,9 +1903,10 @@ void TryScheduleInlineFg(VideoOutConfig& port, int index, uint32_t ctx) {
 	}
 
 	Graphics::NativeGpu::NativeFgPass pass {};
-	pass.shader_va  = h.shader_va;
-	pass.desc_va    = desc_va;
-	pass.curr_va    = curr_va;
+	pass.shader_va      = h.shader_va;
+	pass.desc_va        = desc_va;
+	pass.pre_ui_desc_va = pre_ui_desc_va;
+	pass.curr_va        = curr_va;
 	pass.out_va     = out_va;
 	pass.prev_va    = prev_va;
 	pass.out_size   = out_size;

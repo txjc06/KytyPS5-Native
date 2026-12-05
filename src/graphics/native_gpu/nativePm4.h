@@ -1107,9 +1107,10 @@ public:
 	// the swapchain has a plain copy, or directly on uncompressed buffers), while depth (HTILE) and velocity (DCC)
 	// targets are still untouched and coherent.
 	struct FgPass {
-		uint64_t shader_va  = 0;
-		uint64_t desc_va    = 0;
-		uint64_t curr_va    = 0;
+		uint64_t shader_va      = 0;
+		uint64_t desc_va        = 0; // fallback flip-time descriptor (with HUD freeze masks)
+		uint64_t pre_ui_desc_va = 0; // pre-UI descriptor (no HUD freeze masks; used only when pre-UI intercepts UI)
+		uint64_t curr_va        = 0;
 		uint64_t out_va     = 0;
 		uint64_t prev_va    = 0;
 		uint64_t out_size   = 0;
