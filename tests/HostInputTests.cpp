@@ -303,7 +303,7 @@ void TestSmoothMouseCurveAndMultiKeyDriveMode() {
 	    "LeftStickRight=D",      "R2=Mouse:Left",         "L2=Mouse:Right",         "Cross=Space",
 	    "Cross=Return",          "L3=Left Shift",         "L3=H",                   "Triangle=F",
 	    "Square=R",              "Circle=Left Ctrl",      "Circle=C",               "Circle=Backspace",
-	    "L1=Tab",                "L1=Mouse:X2",           "R1=Q",                   "R1=Mouse:X1",
+	    "Circle=Escape",         "L1=Tab",                "L1=Mouse:X2",            "R1=Q",                   "R1=Mouse:X1",
 	    "R3=X",                  "R3=Mouse:Middle",       "TouchPad=M",             "TouchPad=V",
 	    "Options=P",             "TouchPadMode=F6",       "Up=Up",                  "Up=Mouse:WheelUp",
 	    "Down=Down",             "Down=Left Alt",         "Down=Mouse:WheelDown",   "Left=Left",
