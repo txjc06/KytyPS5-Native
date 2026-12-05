@@ -24,6 +24,7 @@
 #include "graphics/presentation/window/windowInternal.h"
 #include "kytyGitVersion.h"
 #include "libs/controller.h"
+#include "loader/frameGen.h"
 #include "loader/systemContent.h"
 
 #include <SDL3/SDL.h>
@@ -642,6 +643,9 @@ void WindowContext::ProcessEvent(double time_s) {
 			mb.motion_y          = event->motion.yrel;
 			mb.timestamp_seconds = time_s;
 
+			if (!mb.touch) {
+				HostInputMouseRelativeMotion(event->motion.xrel, event->motion.yrel);
+			}
 			GameEventMouse(mb);
 
 			break;
@@ -795,6 +799,38 @@ void WindowContext::Run() {
 	}
 }
 
+static void OnPadReadStateRawMouse(int player, uint32_t buttons, uint8_t* /*right_x*/, uint8_t* /*right_y*/) {
+	if (player != 0 || Loader::FrameGen::EbootBase() == 0) {
+		return;
+	}
+	double dx         = 0.0;
+	double dy         = 0.0;
+	float  sens       = 1.0f;
+	bool   auto_drive = false;
+	const bool capture_on = HostInputConsumeRawMouse(&dx, &dy, &sens, &auto_drive);
+	if (!auto_drive) {
+		HostInputSetRawCameraActive(false);
+		return;
+	}
+	// When L1 (weapon/radio wheel) is held, fall back to right stick so mouse selects slots smoothly.
+	const bool wheel_held = (buttons & Controller::PAD_BUTTON_L1) != 0u;
+	bool       in_vehicle = false;
+	// Base 0.0015 rad/px (~0.086 deg/px, ~4189 px/360 at sens=1.0). Slightly gentler ADS sensitivity
+	// when aiming on foot (L2 held and not inside a vehicle, where L2 is brake).
+	double rad_per_px = 0.0015 * static_cast<double>(sens);
+	if ((buttons & Controller::PAD_BUTTON_L2) != 0u) {
+		// Peek in_vehicle first if L2 held so car braking does not lower driving camera sensitivity.
+		(void)Loader::FrameGen::ApplyRawMouseCamera(0.0, 0.0, 0.0, false, buttons, &in_vehicle);
+		if (!in_vehicle) {
+			rad_per_px *= 0.65;
+		}
+	}
+	const bool active = Loader::FrameGen::ApplyRawMouseCamera(
+	    dx, dy, rad_per_px, capture_on && !wheel_held, buttons, &in_vehicle);
+	HostInputSetRawCameraActive(active);
+	HostInputSetAutoDriveMode(in_vehicle);
+}
+
 static void WindowCreate(WindowContext& context) {
 	EXIT_IF(context.window != nullptr);
 	EXIT_IF(context.graphic_ctx.screen_width == 0);
@@ -819,6 +855,8 @@ static void WindowCreate(WindowContext& context) {
 	if (std::getenv("SDL_HIDAPI_LIBUSB") == nullptr) {
 		SDL_SetHint(SDL_HINT_HIDAPI_LIBUSB, "0");
 	}
+	// Deliver unaccelerated raw hardware mouse counts in relative mode (no desktop pointer accel).
+	SDL_SetHint(SDL_HINT_MOUSE_RELATIVE_SYSTEM_SCALE, "0");
 #endif
 	if (!SDL_InitSubSystem(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
 		EXIT("%s\n", SDL_GetError());
@@ -862,6 +900,7 @@ static void WindowCreate(WindowContext& context) {
 	SDL_SetWindowPosition(context.window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
 	MarkGamescopeWindow(context.window);
 	HostInputInit(context.window);
+	Controller::SetPadReadStateHook(&OnPadReadStateRawMouse);
 	InitializeSystemOverlayInput(context.window);
 	context.UpdateIcon();
 }
@@ -901,6 +940,7 @@ void WindowRun() {
 
 void WindowShutdown() {
 	if (g_window != nullptr) {
+		Controller::SetPadReadStateHook(nullptr);
 		HostInputShutdown();
 		Controller::EmergencyShutdown();
 		g_window.reset();

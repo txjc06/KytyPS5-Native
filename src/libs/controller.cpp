@@ -1616,6 +1616,12 @@ int KYTY_SYSV_ABI PadIsRemoteController(int handle, bool* is_remote) {
 	return OK;
 }
 
+static std::atomic<PadReadStateHookFn> g_pad_read_state_hook {nullptr};
+
+void SetPadReadStateHook(PadReadStateHookFn fn) noexcept {
+	g_pad_read_state_hook.store(fn, std::memory_order_release);
+}
+
 int KYTY_SYSV_ABI PadReadState(int handle, PadData* data) {
 	PRINT_NAME();
 
@@ -1633,6 +1639,12 @@ int KYTY_SYSV_ABI PadReadState(int handle, PadData* data) {
 	PlayerForHandle(handle)->ReadState(&state, &connected, &connected_count);
 
 	pad_fill_data(data, state, connected, connected_count);
+
+	if (connected && handle == PAD_HANDLE) {
+		if (const auto hook = g_pad_read_state_hook.load(std::memory_order_acquire); hook != nullptr) {
+			hook(0, data->buttons, &data->right_stick_x, &data->right_stick_y);
+		}
+	}
 
 	return OK;
 }

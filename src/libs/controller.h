@@ -97,6 +97,9 @@ float GetSettingScale(Setting setting);
 int  PadCheckHandle(int handle);
 bool PadInitialized();
 
+using PadReadStateHookFn = void (*)(int player, uint32_t buttons, uint8_t* right_x, uint8_t* right_y);
+void SetPadReadStateHook(PadReadStateHookFn fn) noexcept;
+
 // Virtual headset only (padVr.cpp): the Sense controller ports of the initial user. Their handles
 // stay outside the per-player range and otherwise act on the first player.
 constexpr int PAD_HANDLE_VR_LEFT = 0x10; // The right controller follows it.

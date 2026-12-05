@@ -23,6 +23,11 @@ void               HostInputShutdown();
 void               HostInputKey(int key_code, bool down);
 void               HostInputMouseButton(uint8_t mouse_button, bool down);
 void               HostInputMouseWheel(float delta_y);
+void               HostInputMouseRelativeMotion(float dx, float dy);
+[[nodiscard]] bool HostInputConsumeRawMouse(double* dx, double* dy, float* sensitivity,
+                                            bool* auto_drive);
+void               HostInputSetRawCameraActive(bool active);
+void               HostInputSetAutoDriveMode(bool in_vehicle);
 void               HostInputMouseTouchPad(bool down, float x, float y);
 void               HostInputMouseMotion(float x, float y);
 void               HostInputPadButton(int id, int sdl_button, bool down);

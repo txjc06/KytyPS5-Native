@@ -20,6 +20,16 @@ bool InstallIfRequested(Program* program, const SymbolDatabase* symbols);
 // Guest VA of struct fg_rt_ctx once InstallIfRequested installed the runtime; 0 otherwise.
 uint64_t ContextVa();
 
+// Relocated guest base VA of PPSA38500 01.002.001 eboot.bin (set even when KYTY_FG_RUNTIME is off); 0 otherwise.
+uint64_t EbootBase() noexcept;
+
+// Applies raw 1:1 mouse delta (dx, dy in pixels) directly to PPSA38500 01.002.001's active gameplay
+// camera heading/pitch (radians, zero deadzone/stick curve/turn-speed cap).
+// Returns true when an active, unfrozen gameplay camera was matched (caller should keep right stick centered);
+// returns false on menus/map/weapon-wheel/cutscenes/unknown cameras (caller can fall back to stick).
+bool ApplyRawMouseCamera(double dx, double dy, double rad_per_px, bool allow_camera,
+                         uint32_t buttons, bool* in_vehicle_out) noexcept;
+
 } // namespace FrameGen
 
 } // namespace Loader

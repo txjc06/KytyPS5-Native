@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
@@ -154,6 +155,7 @@ constexpr std::string_view MOUSE_SENSITIVITY         = "MouseSensitivity=";
 constexpr std::string_view MOUSE_DEADZONE            = "MouseDeadzone=";
 constexpr std::string_view MOUSE_EXPONENT            = "MouseExponent=";
 constexpr std::string_view MOUSE_AUTO_CAPTURE        = "MouseAutoCapture=";
+constexpr std::string_view MOUSE_RAW_CAMERA          = "MouseRawCamera=";
 constexpr std::string_view TOUCH_PARTICLE_SKIN       = "TouchParticleSkin=";
 
 struct MouseJoystickState {
@@ -171,6 +173,16 @@ MouseJoystickState g_mouse;
 SDL_Window*        g_mouse_window   = nullptr;
 uint64_t           g_cursor_hide_at = 0;
 bool               g_drive_mode     = false;
+
+std::mutex        g_raw_mouse_mutex;
+double            g_raw_mouse_dx       = 0.0;
+double            g_raw_mouse_dy       = 0.0;
+std::atomic<bool> g_raw_mouse_enabled  {false};
+std::atomic<bool> g_raw_cam_active     {false};
+std::atomic<bool> g_auto_drive_pending {false};
+std::atomic<bool> g_auto_drive_state   {false};
+bool              g_last_auto_vehicle  = false;
+bool              g_last_raw_active    = false;
 
 constexpr uint32_t SOURCE_MOUSE_BUTTON_TAG = 0x40000000u;
 constexpr uint32_t SOURCE_MOUSE_WHEEL_TAG  = 0x80000000u;
@@ -300,6 +312,11 @@ public:
 				m_mouse_auto_capture = (flag == "1" || flag == "true" || flag == "on");
 				continue;
 			}
+			if (entry.starts_with(MOUSE_RAW_CAMERA)) {
+				const auto flag = entry.substr(MOUSE_RAW_CAMERA.size());
+				m_mouse_raw_camera = (flag == "1" || flag == "true" || flag == "on");
+				continue;
+			}
 			if (entry.starts_with(TOUCH_PARTICLE_SKIN) || entry.starts_with("TouchCursorImage=")) {
 				continue;
 			}
@@ -343,6 +360,7 @@ public:
 	[[nodiscard]] float MouseDeadzone() const { return m_mouse_deadzone; }
 	[[nodiscard]] float MouseExponent() const { return m_mouse_exponent; }
 	[[nodiscard]] bool  MouseAutoCapture() const { return m_mouse_auto_capture; }
+	[[nodiscard]] bool  MouseRawCamera() const { return m_mouse_raw_camera; }
 
 	[[nodiscard]] std::size_t PadControl(std::size_t source) const {
 		return source < m_pad_controls.size() ? m_pad_controls[source] : INVALID_CONTROL;
@@ -427,6 +445,7 @@ private:
 	float m_mouse_deadzone     = 22.0f;
 	float m_mouse_exponent     = 0.75f;
 	bool  m_mouse_auto_capture = false;
+	bool  m_mouse_raw_camera   = false;
 };
 
 const InputMap& GetInputMap() {
@@ -532,7 +551,6 @@ void CycleSettingOnPress(Controller::Setting setting, bool down) {
 bool IsDriveModeSource(uint32_t source_id) {
 	return source_id == static_cast<uint32_t>(SDLK_W) ||
 	       source_id == static_cast<uint32_t>(SDLK_S) ||
-	       source_id == static_cast<uint32_t>(SDLK_SPACE) ||
 	       source_id == static_cast<uint32_t>(SDLK_LSHIFT) ||
 	       source_id == static_cast<uint32_t>(SDLK_LCTRL) ||
 	       source_id == (SOURCE_MOUSE_BUTTON_TAG | SDL_BUTTON_LEFT);
@@ -542,7 +560,6 @@ std::size_t DriveModeOverrideKey(int key_code) {
 	switch (NormalizeKey(static_cast<SDL_Keycode>(key_code))) {
 		case SDLK_W: return ControlFromName("R2");
 		case SDLK_S: return ControlFromName("L2");
-		case SDLK_SPACE: return ControlFromName("R1");
 		case SDLK_LSHIFT: return ControlFromName("LeftStickUp");
 		case SDLK_LCTRL: return ControlFromName("LeftStickDown");
 		default: return INVALID_CONTROL;
@@ -609,8 +626,11 @@ void ReleaseAllHostInputs() {
 	g_wheel_release_ms = {0, 0};
 }
 
-void ToggleDriveMode() {
-	// Release only the 6 keys/buttons whose role changes between on-foot and driving so steering
+void SetDriveMode(bool enabled) {
+	if (g_drive_mode == enabled) {
+		return;
+	}
+	// Release only the keys/buttons whose role changes between on-foot and driving so steering
 	// stays smooth and no trigger/weapon sticks across the transition.
 	std::vector<uint32_t> to_release;
 	for (const auto& h: g_held_sources) {
@@ -621,8 +641,12 @@ void ToggleDriveMode() {
 	for (uint32_t sid: to_release) {
 		ReleaseHostSource(sid);
 	}
-	g_drive_mode = !g_drive_mode;
-	LOGF("Drive mode (W/S=R2/L2, Space=R1, LMB=L1): %s\n", g_drive_mode ? "enabled" : "disabled");
+	g_drive_mode = enabled;
+	LOGF("Drive mode (W/S=R2/L2, LMB=L1): %s\n", g_drive_mode ? "enabled" : "disabled");
+}
+
+void ToggleDriveMode() {
+	SetDriveMode(!g_drive_mode);
 }
 
 void SetControl(std::size_t control, bool down) {
@@ -733,12 +757,19 @@ std::array<int, 2> MapMouseVelocityToStick(double vx, double vy, double sensitiv
 	return {axis(vx), axis(vy)};
 }
 
+void ClearRawMouseDelta() {
+	std::scoped_lock lock(g_raw_mouse_mutex);
+	g_raw_mouse_dx = 0.0;
+	g_raw_mouse_dy = 0.0;
+}
+
 void ResetMouseMotion() {
 	g_mouse.next_poll = 0;
 	g_mouse.last_poll = 0;
 	g_mouse.still_ms  = 0;
 	g_mouse.vx        = 0.0;
 	g_mouse.vy        = 0.0;
+	ClearRawMouseDelta();
 }
 
 void CenterMouseStick() {
@@ -989,7 +1020,14 @@ void HostInputInit(SDL_Window* window) {
 
 void HostInputShutdown() {
 	ReleaseAllHostInputs();
-	g_drive_mode = false;
+	g_drive_mode        = false;
+	g_last_auto_vehicle = false;
+	g_last_raw_active   = false;
+	g_raw_mouse_enabled.store(false, std::memory_order_release);
+	g_raw_cam_active.store(false, std::memory_order_release);
+	g_auto_drive_pending.store(false, std::memory_order_release);
+	g_auto_drive_state.store(false, std::memory_order_release);
+	ClearRawMouseDelta();
 	g_pad_trigger_pressed.clear();
 	HostInputSetTouchPadMode(false);
 	int gamepad_touch_id = -1;
@@ -1067,6 +1105,58 @@ void HostInputMouseWheel(float delta_y) {
 	ApplyHostSource(source_id, control, true);
 }
 
+void HostInputMouseRelativeMotion(float dx, float dy) {
+	if (!g_raw_mouse_enabled.load(std::memory_order_acquire)) {
+		return;
+	}
+	if (!std::isfinite(dx) || !std::isfinite(dy) || (dx == 0.0f && dy == 0.0f)) {
+		return;
+	}
+	std::scoped_lock lock(g_raw_mouse_mutex);
+	g_raw_mouse_dx += static_cast<double>(dx);
+	g_raw_mouse_dy += static_cast<double>(dy);
+}
+
+bool HostInputConsumeRawMouse(double* dx, double* dy, float* sensitivity, bool* auto_drive) {
+	const auto& map     = GetInputMap();
+	const bool  raw_cfg = map.MouseRawCamera();
+	if (auto_drive != nullptr) {
+		*auto_drive = raw_cfg;
+	}
+	if (sensitivity != nullptr) {
+		*sensitivity = map.MouseSensitivity();
+	}
+	if (!raw_cfg || !g_raw_mouse_enabled.load(std::memory_order_acquire)) {
+		if (dx != nullptr) {
+			*dx = 0.0;
+		}
+		if (dy != nullptr) {
+			*dy = 0.0;
+		}
+		return false;
+	}
+	std::scoped_lock lock(g_raw_mouse_mutex);
+	if (dx != nullptr) {
+		*dx = g_raw_mouse_dx;
+	}
+	if (dy != nullptr) {
+		*dy = g_raw_mouse_dy;
+	}
+	g_raw_mouse_dx = 0.0;
+	g_raw_mouse_dy = 0.0;
+	return true;
+}
+
+void HostInputSetRawCameraActive(bool active) {
+	g_raw_cam_active.store(active, std::memory_order_release);
+}
+
+void HostInputSetAutoDriveMode(bool in_vehicle) {
+	if (g_auto_drive_state.exchange(in_vehicle, std::memory_order_acq_rel) != in_vehicle) {
+		g_auto_drive_pending.store(true, std::memory_order_release);
+	}
+}
+
 void HostInputMouseTouchPad(bool down, float x, float y) {
 	RecordMouseTouchPadPosition(x, y);
 	{
@@ -1100,6 +1190,8 @@ void HostInputSetTouchPadMode(bool enabled) {
 			CenterMouseStick();
 			ResetMouseMotion();
 			g_mouse.enabled = false;
+			g_raw_mouse_enabled.store(false, std::memory_order_release);
+			g_raw_cam_active.store(false, std::memory_order_release);
 		}
 		int gamepad_id = -1;
 		{
@@ -1280,6 +1372,8 @@ void HostInputToggleMouseToJoystick() {
 		ResetMouseMotion();
 		g_mouse.enabled         = false;
 		g_mouse.auto_suppressed = true;
+		g_raw_mouse_enabled.store(false, std::memory_order_release);
+		g_raw_cam_active.store(false, std::memory_order_release);
 		LOGF("Mouse to right stick: disabled (F7 to recapture)\n");
 		return;
 	}
@@ -1294,10 +1388,19 @@ void HostInputToggleMouseToJoystick() {
 	ResetMouseMotion();
 	g_mouse.enabled         = true;
 	g_mouse.auto_suppressed = false;
-	LOGF("Mouse to right stick: enabled (F7 to release)\n");
+	g_raw_mouse_enabled.store(GetInputMap().MouseRawCamera(), std::memory_order_release);
+	LOGF("Mouse look: enabled (F7 to release)\n");
 }
 
 bool HostInputWaitEvent(SDL_Event* event, int max_wait_ms) {
+	if (g_auto_drive_pending.exchange(false, std::memory_order_acq_rel)) {
+		const bool veh = g_auto_drive_state.load(std::memory_order_acquire);
+		if (veh != g_last_auto_vehicle) {
+			g_last_auto_vehicle = veh;
+			SetDriveMode(veh);
+		}
+	}
+
 	const uint64_t now_before = SDL_GetTicks();
 	const bool     focused = g_mouse_window != nullptr && SDL_GetKeyboardFocus() == g_mouse_window;
 	if (focused && !g_mouse.enabled && !g_mouse.auto_suppressed && !TouchPadModeActive() &&
@@ -1305,23 +1408,48 @@ bool HostInputWaitEvent(SDL_Event* event, int max_wait_ms) {
 		if (SetRelativeMouseMode(true)) {
 			ResetMouseMotion();
 			g_mouse.enabled = true;
-			LOGF("Mouse to right stick: auto-enabled (F7 to release)\n");
+			g_raw_mouse_enabled.store(GetInputMap().MouseRawCamera(), std::memory_order_release);
+			LOGF("Mouse look: auto-enabled (F7 to release)\n");
 		} else {
 			g_mouse.auto_suppressed = true;
 		}
 	}
 
-	int timeout = -1;
+	int        timeout    = -1;
+	const bool raw_active = g_raw_cam_active.load(std::memory_order_acquire);
 	if (!g_mouse.enabled || !focused) {
+		g_raw_mouse_enabled.store(false, std::memory_order_release);
 		ResetMouseMotion();
 		CenterMouseStick();
+		g_last_raw_active = false;
 	} else {
-		if (g_mouse.next_poll == 0) {
+		g_raw_mouse_enabled.store(GetInputMap().MouseRawCamera(), std::memory_order_release);
+		if (raw_active) {
+			// Raw 1:1 camera owns mouse motion: keep right stick centered and discard stick deltas so
+			// switching back (weapon wheel / pause map) starts cleanly with zero jump.
+			if (!g_last_raw_active) {
+				CenterMouseStick();
+				g_mouse.vx       = 0.0;
+				g_mouse.vy       = 0.0;
+				g_mouse.still_ms = 0;
+			}
 			SDL_GetRelativeMouseState(nullptr, nullptr);
 			g_mouse.last_poll = now_before;
 			g_mouse.next_poll = now_before + MOUSE_POLL_INTERVAL_MS;
+			g_last_raw_active = true;
+			timeout           = MOUSE_POLL_INTERVAL_MS;
+		} else {
+			if (g_last_raw_active || g_mouse.next_poll == 0) {
+				SDL_GetRelativeMouseState(nullptr, nullptr);
+				g_mouse.vx        = 0.0;
+				g_mouse.vy        = 0.0;
+				g_mouse.still_ms  = 0;
+				g_mouse.last_poll = now_before;
+				g_mouse.next_poll = now_before + MOUSE_POLL_INTERVAL_MS;
+				g_last_raw_active = false;
+			}
+			timeout = PollMouse(now_before);
 		}
-		timeout = PollMouse(now_before);
 	}
 
 	if (const int wheel_timeout = PollMouseWheel(now_before); wheel_timeout >= 0) {

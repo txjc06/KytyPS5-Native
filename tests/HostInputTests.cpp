@@ -295,59 +295,82 @@ void TestSmoothMouseCurveAndMultiKeyDriveMode() {
 	}
 	Check(host_rstick == std::array {128, 128}, "stick failed to return to center after mouse stopped");
 
-	// 2. Full GTA PC keymap validates cleanly, including multi-key aliases, wheel, and DriveMode.
+	// 2. Full GTA VI Default PC keymap validates cleanly, including MouseRawCamera, multi-key aliases, wheel, and DriveMode.
 	Config::ConfigOptions options;
 	options.keymap = {
-	    "MouseAutoCapture=1",    "MouseSensitivity=1.2",  "MouseDeadzone=22",       "MouseExponent=0.75",
-	    "LeftStickUp=W",         "LeftStickDown=S",       "LeftStickLeft=A",        "LeftStickRight=D",
-	    "R2=Mouse:Left",         "L2=Mouse:Right",        "Cross=Left Shift",       "Cross=Return",
-	    "Square=Space",          "Triangle=F",            "Circle=R",               "Circle=Backspace",
+	    "MouseAutoCapture=1",    "MouseRawCamera=1",      "MouseSensitivity=1.2",   "MouseDeadzone=22",
+	    "MouseExponent=0.75",    "LeftStickUp=W",         "LeftStickDown=S",        "LeftStickLeft=A",
+	    "LeftStickRight=D",      "R2=Mouse:Left",         "L2=Mouse:Right",         "Cross=Space",
+	    "Cross=Return",          "L3=Left Shift",         "L3=H",                   "Triangle=F",
+	    "Square=R",              "Circle=Left Ctrl",      "Circle=C",               "Circle=Backspace",
 	    "L1=Tab",                "L1=Mouse:X2",           "R1=Q",                   "R1=Mouse:X1",
-	    "L3=Left Ctrl",          "L3=H",                  "R3=C",                   "R3=Mouse:Middle",
-	    "Options=M",             "Options=P",             "TouchPad=V",             "TouchPadMode=F6",
-	    "Up=Up",                 "Up=Mouse:WheelUp",      "Down=Down",              "Down=Left Alt",
-	    "Down=Mouse:WheelDown",  "Left=Left",             "Left=G",                 "Right=Right",
-	    "Right=E",               "DriveMode=CapsLock",
+	    "R3=X",                  "R3=Mouse:Middle",       "TouchPad=M",             "TouchPad=V",
+	    "Options=P",             "TouchPadMode=F6",       "Up=Up",                  "Up=Mouse:WheelUp",
+	    "Down=Down",             "Down=Left Alt",         "Down=Mouse:WheelDown",   "Left=Left",
+	    "Left=G",                "Right=Right",           "Right=E",                "DriveMode=CapsLock",
 	};
 	Config::Load(options);
 	const InputMap gta;
-	Check(gta.Custom() && gta.MouseAutoCapture() && Near(gta.MouseSensitivity(), 1.2f) &&
-	          Near(gta.MouseDeadzone(), 22.0f) && Near(gta.MouseExponent(), 0.75f),
+	Check(gta.Custom() && gta.MouseAutoCapture() && gta.MouseRawCamera() &&
+	          Near(gta.MouseSensitivity(), 1.2f) && Near(gta.MouseDeadzone(), 22.0f) &&
+	          Near(gta.MouseExponent(), 0.75f),
 	      "GTA mouse options failed to parse");
-	Check(gta.FindKey(SDLK_LSHIFT) == ControlFromName("Cross") &&
+	Check(gta.FindKey(SDLK_SPACE) == ControlFromName("Cross") &&
 	          gta.FindKey(SDLK_RETURN) == ControlFromName("Cross") &&
-	          gta.FindKey(SDLK_R) == ControlFromName("Circle") &&
+	          gta.FindKey(SDLK_LSHIFT) == ControlFromName("L3") &&
+	          gta.FindKey(SDLK_F) == ControlFromName("Triangle") &&
+	          gta.FindKey(SDLK_R) == ControlFromName("Square") &&
+	          gta.FindKey(SDLK_LCTRL) == ControlFromName("Circle") &&
+	          gta.FindKey(SDLK_C) == ControlFromName("Circle") &&
 	          gta.FindKey(SDLK_BACKSPACE) == ControlFromName("Circle") &&
+	          gta.FindKey(SDLK_M) == ControlFromName("TouchPad") &&
+	          gta.FindKey(SDLK_P) == ControlFromName("Options") &&
 	          gta.FindMouseWheel(1) == ControlFromName("Up") &&
 	          gta.FindMouseWheel(-1) == ControlFromName("Down") &&
 	          gta.FindKey(SDLK_CAPSLOCK) == ControlFromName("DriveMode"),
-	      "multi-key aliases, wheel, or DriveMode were dropped");
+	      "GTA VI Default keymap entries, aliases, wheel, or DriveMode were dropped");
 
-	// 3. Source-tracked refcounting & DriveMode swap via ApplyHostSource / ToggleDriveMode.
+	// Raw relative mouse accumulation and auto-drive transition.
+	g_raw_mouse_enabled.store(true, std::memory_order_release);
+	ClearRawMouseDelta();
+	HostInputMouseRelativeMotion(12.5f, -3.25f);
+	HostInputMouseRelativeMotion(-2.5f, 1.25f);
+	{
+		std::scoped_lock lock(g_raw_mouse_mutex);
+		Check(Near(static_cast<float>(g_raw_mouse_dx), 10.0f) &&
+		          Near(static_cast<float>(g_raw_mouse_dy), -2.0f),
+		      "raw mouse relative deltas did not accumulate with subpixel precision");
+	}
+	ClearRawMouseDelta();
+	g_raw_mouse_enabled.store(false, std::memory_order_release);
+
+	// 3. Source-tracked refcounting & DriveMode swap (including auto vehicle toggle) via ApplyHostSource.
 	Inputs inputs;
 	host_buttons  = 0;
 	host_lstick   = {128, 128};
 	host_triggers = {0, 0};
-	ApplyHostSource(static_cast<uint32_t>(SDLK_LSHIFT), ControlFromName("Cross"), true);
+	ApplyHostSource(static_cast<uint32_t>(SDLK_SPACE), ControlFromName("Cross"), true);
 	ApplyHostSource(static_cast<uint32_t>(SDLK_RETURN), ControlFromName("Cross"), true);
 	Check((host_buttons & PAD_BUTTON_CROSS) != 0, "multi-key press did not assert Cross");
-	ApplyHostSource(static_cast<uint32_t>(SDLK_LSHIFT), ControlFromName("Cross"), false);
+	ApplyHostSource(static_cast<uint32_t>(SDLK_SPACE), ControlFromName("Cross"), false);
 	Check((host_buttons & PAD_BUTTON_CROSS) != 0, "releasing first alias prematurely cleared Cross");
 	ApplyHostSource(static_cast<uint32_t>(SDLK_RETURN), ControlFromName("Cross"), false);
 	Check((host_buttons & PAD_BUTTON_CROSS) == 0, "releasing last alias did not clear Cross");
 
-	// Hold W (walk forward) + A (steer left), toggle DriveMode -> W releases cleanly while A stays held.
+	// Hold W (walk forward) + A (steer left), auto-enter vehicle -> W releases cleanly while A stays held.
 	ApplyHostSource(static_cast<uint32_t>(SDLK_W), ControlFromName("LeftStickUp"), true);
 	ApplyHostSource(static_cast<uint32_t>(SDLK_A), ControlFromName("LeftStickLeft"), true);
 	Check(host_lstick == std::array {0, 0}, "W+A did not set LeftStick to (0, 0)");
-	ToggleDriveMode();
+	HostInputSetAutoDriveMode(true);
+	WaitAt(1500);
 	Check(g_drive_mode && host_lstick == std::array {0, 128},
-	      "toggling DriveMode did not release W cleanly while keeping A steering held");
+	      "auto DriveMode on vehicle entry did not release W cleanly while keeping A steering held");
 	ApplyHostSource(static_cast<uint32_t>(SDLK_W), DriveModeOverrideKey(SDLK_W), true);
 	Check(host_triggers[1] == 255, "W in DriveMode did not assert R2 gas");
-	ToggleDriveMode();
+	HostInputSetAutoDriveMode(false);
+	WaitAt(1510);
 	Check(!g_drive_mode && host_triggers[1] == 0 && host_lstick == std::array {0, 128},
-	      "leaving DriveMode left R2 stuck or dropped A");
+	      "auto DriveMode on vehicle exit left R2 stuck or dropped A");
 	ReleaseAllHostInputs();
 	Check(host_lstick == std::array {128, 128} && host_buttons == 0,
 	      "ReleaseAllHostInputs left state stuck");
