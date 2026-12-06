@@ -1,9 +1,13 @@
 #include "loader/frameGen.h"
 
+#include "common/abi.h"
 #include "common/virtualMemory.h"
+#include "graphics/presentation/exitVideo.h"
 #include "kernel/memory.h"
 #include "loader/runtimeLinker.h"
 #include "loader/symbolDatabase.h"
+
+#include <SDL3/SDL.h>
 
 #include <algorithm>
 #include <array>
@@ -105,6 +109,44 @@ constexpr uint64_t kVtFirstPersonRva  = 0xA2DEF70ull; // camFirstPersonCamera vt
 constexpr uint64_t kEbootDataStartRva = 0xA3F0000ull; // PT_LOAD[7] RW .data/.bss start
 constexpr uint32_t kHeadingOffTp      = 0x2E70u;
 constexpr uint32_t kHeadingOffFp      = 0x2CA0u;
+
+// PPSA38500 01.002.001 Pause Menu "Exit Game" (ported from gamingwithhomie/larp PR #613):
+// 1. pause_menu.DataProvider (vt[14] at eboot+0x51c7260) computes ExitGameVisible (+0x84) as
+//    (mode != 0x5b5eeffe) at 0x51c75c4, hiding the Game page's Exit item in Story Mode.
+//    Patching the two setne instructions (0x51c75cb and 0x51c75f0) to 1 makes Exit Game visible
+//    whenever the pause menu opens and notifies UI bindings ("pause_menu", 0x01c46ad2).
+// 2. StateDispatchScriptEvent::OnEnter (vtable slot 8 at eboot+0xa0ee718 -> eboot+0x535be40)
+//    dispatches state+0x20 event hash to g_ScriptEventManager. For EXIT_GAME (0xF352993A),
+//    console scripts reload the last save; we intercept it and push SDL_EVENT_QUIT instead.
+constexpr uint64_t kExitGameVisCheckRva   = 0x051c75c4ull;
+constexpr uint64_t kExitGameVisSetAlOff   = 7u;  // 0x51c75cb: 0f 95 c0 -> b0 01 90 (mov $1,%al; nop)
+constexpr uint64_t kExitGameVisSetMemOff  = 44u; // 0x51c75f0: 0f 95 02 -> c6 02 01 (movb $1,(%rdx))
+constexpr uint64_t kStateDispatchSlotRva  = 0x0a0ee718ull;
+constexpr uint64_t kStateDispatchEnterRva = 0x0535be40ull;
+constexpr uint32_t kEventHashExitGame     = 0xF352993Au; // joaat("EXIT_GAME")
+constexpr std::array<uint8_t, 54> kExitGameVisExpected = {
+    0x41, 0x81, 0xfd, 0xfe, 0xef, 0x5e, 0x5b, // cmp $0x5b5eeffe,%r13d
+    0x0f, 0x95, 0xc0,                         // setne %al
+    0x48, 0x85, 0xff,                         // test %rdi,%rdi
+    0x74, 0x27,                               // je +0x27
+    0x32, 0x83, 0x84, 0x00, 0x00, 0x00,       // xor 0x84(%rbx),%al
+    0xa8, 0x01,                               // test $0x1,%al
+    0x74, 0x1d,                               // je +0x1d
+    0x48, 0x8d, 0x93, 0x84, 0x00, 0x00, 0x00, // lea 0x84(%rbx),%rdx
+    0x41, 0x81, 0xfd, 0xfe, 0xef, 0x5e, 0x5b, // cmp $0x5b5eeffe,%r13d
+    0xbe, 0xd2, 0x6a, 0xc4, 0x01,             // mov $0x1c46ad2,%esi ("pause_menu")
+    0x0f, 0x95, 0x02,                         // setne (%rdx)
+    0x31, 0xc9,                               // xor %ecx,%ecx
+    0xe8, 0xb6, 0x89, 0x7c, 0xfc,             // call 0x198ffb0 (NotifyPropertyChanged)
+};
+constexpr std::array<uint8_t, 16> kStateDispatchPrologue = {
+    0x55, 0x48, 0x89, 0xe5, 0x53, 0x48, 0x83, 0xec,
+    0x28, 0x48, 0x8b, 0x1d, 0x58, 0xe1, 0x08, 0x05,
+};
+
+using StateDispatchFn = void(KYTY_SYSV_ABI*)(void* state);
+std::atomic<StateDispatchFn> g_orig_state_dispatch {nullptr};
+std::atomic<bool>            g_exit_game_triggered {false};
 constexpr int      kProtCpuRead       = 0x01;
 constexpr int      kProtCpuWrite      = 0x02;
 constexpr float    kPi                = 3.14159265358979323846f;
@@ -167,6 +209,62 @@ void Write(uint64_t address, const void* data, size_t size) {
 	Common::VirtualMemory::FlushInstructionCache(address, size);
 }
 
+void KYTY_SYSV_ABI OnStateDispatchScriptEvent(void* state) {
+	if (state != nullptr) {
+		uint32_t event_hash = 0;
+		std::memcpy(&event_hash, static_cast<const uint8_t*>(state) + 0x20, sizeof(event_hash));
+		if (event_hash == kEventHashExitGame) {
+			if (!g_exit_game_triggered.exchange(true, std::memory_order_acq_rel)) {
+				std::printf("pause menu: Exit Game chosen; ending the title cleanly\n");
+				std::fflush(stdout);
+				Libs::Graphics::MarkUserExit();
+				SDL_Event quit {};
+				quit.type = SDL_EVENT_QUIT;
+				SDL_PushEvent(&quit);
+			}
+			return;
+		}
+	}
+	if (const auto orig = g_orig_state_dispatch.load(std::memory_order_acquire); orig != nullptr) {
+		orig(state);
+	}
+}
+
+void InstallExitGame(uint64_t base, uint64_t mapped_size) {
+	if (const char* env = std::getenv("KYTY_EXIT_GAME"); env != nullptr && std::strcmp(env, "0") == 0) {
+		std::printf("pause menu: Exit Game disabled by KYTY_EXIT_GAME=0\n");
+		return;
+	}
+	if (mapped_size <= kStateDispatchSlotRva + 8u ||
+	    mapped_size <= kExitGameVisCheckRva + kExitGameVisExpected.size()) {
+		return;
+	}
+	if (Read64(base + kStateDispatchSlotRva) != base + kStateDispatchEnterRva ||
+	    std::memcmp(reinterpret_cast<const void*>(base + kStateDispatchEnterRva),
+	                kStateDispatchPrologue.data(), kStateDispatchPrologue.size()) != 0) {
+		std::printf("pause menu: Exit Game skipped (StateDispatchScriptEvent signature mismatch)\n");
+		return;
+	}
+	if (std::memcmp(reinterpret_cast<const void*>(base + kExitGameVisCheckRva),
+	                kExitGameVisExpected.data(), kExitGameVisExpected.size()) != 0) {
+		std::printf("pause menu: Exit Game skipped (ExitGameVisible site mismatch)\n");
+		return;
+	}
+	const uint8_t mov_al_1[3]  = {0xb0, 0x01, 0x90}; // mov $0x1,%al; nop
+	const uint8_t mov_mem_1[3] = {0xc6, 0x02, 0x01}; // movb $0x1,(%rdx)
+	Write(base + kExitGameVisCheckRva + kExitGameVisSetAlOff, mov_al_1, sizeof(mov_al_1));
+	Write(base + kExitGameVisCheckRva + kExitGameVisSetMemOff, mov_mem_1, sizeof(mov_mem_1));
+
+	g_exit_game_triggered.store(false, std::memory_order_relaxed);
+	g_orig_state_dispatch.store(reinterpret_cast<StateDispatchFn>(base + kStateDispatchEnterRva),
+	                            std::memory_order_release);
+	const uint64_t hook_va = reinterpret_cast<uint64_t>(&OnStateDispatchScriptEvent);
+	Write(base + kStateDispatchSlotRva, &hook_va, sizeof(hook_va));
+	std::printf("pause menu: Exit Game enabled (ExitGameVisible forced on, "
+	            "StateDispatchScriptEvent slot eboot+0x%llx hooked; KYTY_EXIT_GAME=0 disables)\n",
+	            static_cast<unsigned long long>(kStateDispatchSlotRva));
+}
+
 uint32_t FloatBits(float f) {
 	uint32_t u = 0;
 	std::memcpy(&u, &f, 4);
@@ -193,6 +291,7 @@ bool InstallIfRequested(Program* program, const SymbolDatabase* symbols) {
 	if (is_gta6_1002) {
 		g_eboot_mapped_size.store(program->mapped_size, std::memory_order_relaxed);
 		g_eboot_base.store(base, std::memory_order_release);
+		InstallExitGame(base, program->mapped_size);
 	}
 	const char* dir = std::getenv("KYTY_FG_RUNTIME");
 	if (dir == nullptr || dir[0] == '\0') {
