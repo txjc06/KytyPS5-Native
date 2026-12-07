@@ -250,6 +250,49 @@ public:
 		// views into one placeholder before publishing it there.
 		EXIT_IF(views > 1 && !CoalescePlaceholders(vaddr, size));
 #else
+#if KYTY_GEM_BACKING_SUPPORTED
+		if (t_unbind_batch != nullptr) {
+			if (!t_unbind_batch->empty() && t_unbind_batch->back().first + t_unbind_batch->back().second == vaddr) {
+				t_unbind_batch->back().second += size;
+			} else {
+				t_unbind_batch->emplace_back(vaddr, size);
+			}
+			return;
+		}
+#endif
+		UnmapRun(vaddr, size);
+#endif
+	}
+
+#if KYTY_GEM_BACKING_SUPPORTED
+	static bool UnbindBatchOn() {
+		static const bool on = [] {
+			const char* v = std::getenv("KYTY_AMM_UNBIND_BATCH");
+			return v == nullptr || v[0] != '0';
+		}();
+		return on;
+	}
+	bool BeginUnbindBatch() {
+		if (t_unbind_batch != nullptr || !UnbindBatchOn()) {
+			return false;
+		}
+		t_unbind_buffer.clear();
+		t_unbind_batch = &t_unbind_buffer;
+		return true;
+	}
+	void EndUnbindBatch(uint64_t ranges) {
+		t_unbind_batch = nullptr;
+		for (const auto& [start, size]: t_unbind_buffer) {
+			UnmapRun(start, size);
+		}
+		t_unbind_buffer.clear();
+		(void)ranges;
+	}
+#endif
+
+private:
+#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
+	void UnmapRun(uint64_t vaddr, uint64_t size) {
 		// Replace only the requested range so concurrent accesses and GPU watch
 		// protections on the surviving mappings remain intact.
 		EXIT_IF(!UnmapViewPreservePlaceholder(reinterpret_cast<void*>(vaddr), size));
@@ -259,10 +302,12 @@ public:
 			m_gem->UnbindView(vaddr, size);
 		}
 #endif
-#endif
 	}
-
-private:
+#endif
+#if KYTY_GEM_BACKING_SUPPORTED
+	static inline thread_local std::vector<std::pair<uint64_t, uint64_t>>* t_unbind_batch = nullptr;
+	static inline thread_local std::vector<std::pair<uint64_t, uint64_t>>  t_unbind_buffer;
+#endif
 	static constexpr uint64_t PageBits    = 14;
 	static constexpr uint64_t PageMask    = (uint64_t {1} << PageBits) - 1u;
 	static constexpr uint64_t BucketPages = uint64_t {1} << 16u;
@@ -691,6 +736,11 @@ public:
 		AddFreeUnlocked(vaddr, size);
 		return true;
 	}
+
+#if KYTY_GEM_BACKING_SUPPORTED
+	bool BeginUnbindBatch() { return m_backing->BeginUnbindBatch(); }
+	void EndUnbindBatch(uint64_t ranges) { m_backing->EndUnbindBatch(ranges); }
+#endif
 
 	uint64_t FindFreeAligned(uint64_t search_start, uint64_t search_end, uint64_t size,
 	                         uint64_t alignment) {

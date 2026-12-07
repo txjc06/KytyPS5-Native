@@ -8099,8 +8099,12 @@ private:
 		const char* v = std::getenv("KYTY_NATIVE_GPU_REWIND_POLL_US");
 		return v != nullptr && v[0] != '\0' ? std::max(20l, std::strtol(v, nullptr, 10)) : 100l;
 	}();
-	uint64_t                   m_chunks         = 0;
-	uint32_t                   m_chunk_refused  = 0;
+	uint64_t                                   m_chunks         = 0;
+	uint32_t                                   m_chunk_refused  = 0;
+	std::vector<uint32_t>                      m_chunk_flat;
+	std::vector<SourcePiece>                   m_chunk_source;
+	std::vector<uint32_t>                      m_chunk_marks;
+	std::vector<std::pair<uint32_t, uint32_t>> m_chunk_bounds;
 	std::map<uint32_t, double> m_hold_since; // queue -> when its front piece was first found held
 	uint32_t                   m_stale_logged = 0;
 	struct Piece {
@@ -8707,11 +8711,14 @@ private:
 		if (stream && !job.continues && Shadow::Instance().StreamActive()) {
 			PumpAndFlush();
 		}
-		std::vector<uint32_t>     flat;
-		std::vector<SourcePiece>  source;
+		auto& flat   = m_chunk_flat;
+		auto& source = m_chunk_source;
+		auto& marks  = m_chunk_marks;
+		flat.clear();
+		source.clear();
+		marks.clear();
 		std::span<const uint32_t> whole(job.buffer, job.size_dw);
 		std::string               why;
-		std::vector<uint32_t>     marks;
 		if (FlattenIndirectBuffers(whole, &flat, &why, &source, &marks)) {
 			whole = flat;
 		} else if (!why.empty()) {
@@ -8720,9 +8727,10 @@ private:
 			// longer match its source and the direct runs would run other memory (GT7 hung at once).
 			return false;
 		} else {
-			source = {SourcePiece {0, job.size_dw, reinterpret_cast<uint64_t>(job.buffer)}};
+			source.push_back(SourcePiece {0, job.size_dw, reinterpret_cast<uint64_t>(job.buffer)});
 		}
-		std::vector<std::pair<uint32_t, uint32_t>> chunks; // [begin, end) at packet boundaries
+		auto& chunks = m_chunk_bounds; // [begin, end) at packet boundaries
+		chunks.clear();
 		const uint32_t max_guest_chunk = (stream && Shadow::Instance().CpShadowLoadActive()) ? m_slice_dw : 0u;
 		SplitDcbChunks(whole, marks, m_chunk_guest, kGuestChunkMin, m_chunk_dw, max_guest_chunk, &chunks);
 		static const bool compare = EnvOn("KYTY_NATIVE_GPU_CHUNK_COMPARE");

@@ -1276,6 +1276,7 @@ public:
 		RetireBoUnlocked(block.bo);
 		block.bo.uswc  = false;
 		block.resident = false;
+		m_handles_gen.fetch_add(1, std::memory_order_release);
 		SetIntervalUnlocked(m_coherent, start, start + block.size, false);
 		SetIntervalUnlocked(m_uswc, start, start + block.size, false);
 		SetIntervalUnlocked(m_non_uswc, start, start + block.size, false);
@@ -1458,6 +1459,13 @@ public:
 	// Turismo deadlocked so), the last list is returned. A block promoted meanwhile is listed by the
 	// next submission; always-valid blocks are never listed.
 	[[nodiscard]] std::vector<uint32_t> CreatedHandles() const {
+		const uint64_t gen = m_handles_gen.load(std::memory_order_acquire);
+		{
+			std::lock_guard<std::mutex> last(m_handles_mutex);
+			if (m_last_handles_gen == gen && !m_last_handles.empty()) {
+				return m_last_handles;
+			}
+		}
 		std::unique_lock<std::mutex> lock(m_lock, std::try_to_lock);
 		if (!lock.owns_lock()) {
 			std::lock_guard<std::mutex> last(m_handles_mutex);
@@ -1466,6 +1474,7 @@ public:
 			}
 			lock.lock();
 		}
+		const uint64_t        cur_gen = m_handles_gen.load(std::memory_order_acquire);
 		std::vector<uint32_t> handles;
 		handles.reserve(m_blocks.size() + m_external.size() + m_carves.size() + 1);
 		for (const auto& block: m_blocks) {
@@ -1486,7 +1495,8 @@ public:
 		}
 		{
 			std::lock_guard<std::mutex> last(m_handles_mutex);
-			m_last_handles = handles;
+			m_last_handles     = handles;
+			m_last_handles_gen = cur_gen;
 		}
 		return handles;
 	}
@@ -1680,6 +1690,7 @@ public:
 		}
 		MarkVaStale(); // KFD queues may hold translations to the block buffers: flushed before the next KFD submission
 		m_carves[b] = Carve {bo, size, true};
+		m_handles_gen.fetch_add(1, std::memory_order_release);
 		m_carved_bytes += size;
 		uint64_t usable = 0;
 		uint64_t used   = 0;
@@ -3290,6 +3301,7 @@ private:
 			TimedMunmap(from_cpu, block.size);
 			RetireBoUnlocked(block.bo);
 			block.bo = bo;
+			m_handles_gen.fetch_add(1, std::memory_order_release);
 			std::fprintf(stderr, "GemBacking: block %llu moved to an exportable buffer\n", static_cast<unsigned long long>(index));
 			return true;
 		}
@@ -3297,6 +3309,7 @@ private:
 		            static_cast<off_t>(block.size));
 		block.bo       = bo;
 		block.resident = true;
+		m_handles_gen.fetch_add(1, std::memory_order_release);
 		if (index < m_block_resident_count) {
 			m_block_resident[index].store(1, std::memory_order_release);
 		}
@@ -3379,6 +3392,7 @@ private:
 				return false;
 			}
 			m_external.emplace(vaddr, External {vaddr + size, 0, gpu_write, a.handle});
+			m_handles_gen.fetch_add(1, std::memory_order_release);
 			pending.push_back({vaddr, vaddr + size, gpu_write});
 			return true;
 		}
@@ -3407,6 +3421,7 @@ private:
 			MarkVaStale(); // a KFD queue may hold the PRT translations (zeros) of the hole
 		}
 		m_external.emplace(vaddr, External {vaddr + size, u.handle, gpu_write});
+		m_handles_gen.fetch_add(1, std::memory_order_release);
 		pending.push_back({vaddr, vaddr + size, gpu_write});
 		return true;
 	}
@@ -3607,6 +3622,7 @@ private:
 				EraseMappingIndexUnlocked(GpuMappingIndex::Kind::External, it->first, it->second.end);
 				overlapping.emplace_back(it->first, it->second);
 				it = m_external.erase(it);
+				m_handles_gen.fetch_add(1, std::memory_order_release);
 			} else {
 				++it;
 			}
@@ -3698,6 +3714,8 @@ private:
 	Bo                            m_tlb_bo;              // FlushKfdTlb's buffer
 	mutable std::mutex            m_handles_mutex;       // m_last_handles
 	mutable std::vector<uint32_t> m_last_handles;        // CreatedHandles' last list
+	mutable std::atomic<uint64_t> m_handles_gen {1};     // bumped on any resident/carve/external change
+	mutable uint64_t              m_last_handles_gen = 0;
 	mutable std::atomic<uint64_t> m_va_changes {0};      // VaOp calls (FlushKfdTlb)
 	std::vector<std::pair<uint64_t, Bo>> m_retired;         // (VaChanges when moved off, buffer): ReleaseRetired
 	std::atomic<bool>             m_has_retired {false};    // lock-free check for pending m_retired entries

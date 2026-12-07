@@ -2611,12 +2611,20 @@ static void UnmapMemoryOwners(const std::vector<VirtualRanges::Range>& ranges, C
 	bool any_direct = false;
 	{
 		std::lock_guard state(g_memory_state_mutex);
+#if KYTY_GEM_BACKING_SUPPORTED
+		const bool batch = ranges.size() > 1 && g_guest_address_space->BeginUnbindBatch();
+#endif
 		for (const auto& range: ranges) {
 			if (range.type == VirtualRangeType::Direct) {
 				any_direct = true;
 			}
 			UnmapMemoryOwner(range);
 		}
+#if KYTY_GEM_BACKING_SUPPORTED
+		if (batch) {
+			g_guest_address_space->EndUnbindBatch(ranges.size());
+		}
+#endif
 		commit();
 	}
 	FreeCallbacks(ranges);
