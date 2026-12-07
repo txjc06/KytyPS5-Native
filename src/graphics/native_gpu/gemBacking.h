@@ -194,6 +194,58 @@ public:
 		return on;
 	}
 
+	// Per-block CPU write-combining policy for always-valid GTT blocks (KYTY_NATIVE_GPU_BO_USWC).
+	// Un-snooped GTT eliminates GPU->CPU L3 cache snooping across Zen 2 CCXs, matching PS5 "Garlic"
+	// semantics, without slowing random CPU reads on cached "Onion" / C_SHARED memory when scoped.
+	// Values: 0/off/none (default, all WB), 1/all (all USWC), garlic (types 3,11 exclusively),
+	// amm/gpu (automatic-pool types 3,11 with no PROT_CPU_READ), or comma-separated type ids.
+	struct UswcConfig {
+		enum class Mode { Off, All, Types, AmmGpu };
+		Mode             mode = Mode::Off;
+		std::vector<int> types;
+		[[nodiscard]] bool MatchesType(int type) const {
+			return std::find(types.begin(), types.end(), type) != types.end();
+		}
+		[[nodiscard]] bool IsSelective() const { return mode == Mode::Types || mode == Mode::AmmGpu; }
+	};
+	static UswcConfig ParseUswcConfig(const char* v) {
+		UswcConfig cfg {};
+		if (v == nullptr || v[0] == '\0' || std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 ||
+		    std::strcmp(v, "none") == 0) {
+			return cfg;
+		}
+		if (std::strcmp(v, "1") == 0 || std::strcmp(v, "all") == 0) {
+			cfg.mode = UswcConfig::Mode::All;
+			return cfg;
+		}
+		if (std::strcmp(v, "garlic") == 0) {
+			cfg.mode  = UswcConfig::Mode::Types;
+			cfg.types = {3, 11}; // PS4 WC_GARLIC (3), PS5 SCE_KERNEL_MTYPE_C (11)
+			return cfg;
+		}
+		if (std::strcmp(v, "amm") == 0 || std::strcmp(v, "gpu") == 0) {
+			cfg.mode  = UswcConfig::Mode::AmmGpu;
+			cfg.types = {3, 11};
+			return cfg;
+		}
+		for (const char* p = v; *p != '\0';) {
+			char*      next = nullptr;
+			const long n    = std::strtol(p, &next, 0);
+			if (next == p) {
+				break;
+			}
+			cfg.types.push_back(static_cast<int>(n));
+			p = *next == ',' ? next + 1 : next;
+		}
+		if (!cfg.types.empty()) {
+			cfg.mode = UswcConfig::Mode::Types;
+		}
+		return cfg;
+	}
+	static UswcConfig DefaultUswcConfig() {
+		return ParseUswcConfig(std::getenv("KYTY_NATIVE_GPU_BO_USWC"));
+	}
+
 	// Batch page-table update waits across multi-op mapping batches (KYTY_AMM_VA_BATCH, default ON).
 	static bool VaBatchSyncWanted() {
 		static const bool on = [] {
@@ -233,6 +285,7 @@ public:
 				m_owner              = false;
 				if (point != 0) {
 					m_gem->WaitVaUpdates(50, point);
+					m_gem->PublishPendingMappings(point);
 				}
 			} else if (m_nested) {
 				DeferredVa().depth--;
@@ -430,10 +483,14 @@ public:
 			self->m_blocks[i].size = (size - start < BlockSize()) ? size - start : BlockSize();
 			self->m_block_resident[i].store(0, std::memory_order_relaxed);
 		}
+		if (self->m_uswc_cfg.mode != UswcConfig::Mode::Off) {
+			const char* raw = std::getenv("KYTY_NATIVE_GPU_BO_USWC");
+			std::fprintf(stderr, "GemBacking: GTT USWC enabled (KYTY_NATIVE_GPU_BO_USWC=%s)\n", raw != nullptr ? raw : "");
+		}
 		// The dummy is a block buffer too (always valid with map residency), so that its mappings, like the blocks',
 		// may go with explicit sync (VaExplicit) and submissions need not list it.
 		void* dummy_cpu = MAP_FAILED;
-		if (self->CreateBlockBo(BlockSize(), &self->m_dummy)) {
+		if (self->CreateBlockBo(BlockSize(), &self->m_dummy, self->m_uswc_cfg.mode == UswcConfig::Mode::All)) {
 			dummy_cpu = self->m_dummy.dmabuf_fd >= 0
 			                ? TimedMmap(nullptr, BlockSize(), PROT_READ | PROT_WRITE, MAP_SHARED, self->m_dummy.dmabuf_fd, 0)
 			                : TimedMmap(nullptr, BlockSize(), PROT_READ | PROT_WRITE, MAP_SHARED, self->m_drm_fd,
@@ -515,6 +572,17 @@ public:
 	}
 
 	~GemBacking() {
+		if (m_va_point != 0 || m_uswc_blocks_created != 0 || m_wb_blocks_created != 0) {
+			std::fprintf(stderr,
+			             "GemBacking: summary: %llu GEM_VA points in %llu waits; blocks promoted: %llu USWC, %llu WB "
+			             "(types mask 0x%x, retype warns %llu, cpu-read warns %llu)\n",
+			             static_cast<unsigned long long>(m_va_point),
+			             static_cast<unsigned long long>(m_va_waits.load(std::memory_order_relaxed)),
+			             static_cast<unsigned long long>(m_uswc_blocks_created),
+			             static_cast<unsigned long long>(m_wb_blocks_created), m_type_seen_mask,
+			             static_cast<unsigned long long>(m_uswc_retype_warnings),
+			             static_cast<unsigned long long>(m_uswc_cpu_read_warnings));
+		}
 		if (m_va2) {
 			std::fprintf(stderr, "GemBacking: GEM_VA2: %llu ops in %llu ioctls\n", static_cast<unsigned long long>(m_va2_ops),
 			             static_cast<unsigned long long>(m_va2_calls));
@@ -602,7 +670,7 @@ public:
 			return false;
 		}
 		std::lock_guard<std::mutex> lock(m_lock);
-		m_mapping_index.Erase(GpuMappingIndex::Kind::Direct, vaddr, vaddr + size);
+		EraseMappingIndexUnlocked(GpuMappingIndex::Kind::Direct, vaddr, vaddr + size);
 		bool ok = ForEachBackingPiece(offset, size,
 		                              [&](const Bo& bo, uint64_t bo_size, uint64_t inner, bool resident, bool carved, uint64_t done, uint64_t part) {
 			void* const dst = reinterpret_cast<void*>(vaddr + done);
@@ -621,7 +689,7 @@ public:
 		if (ok) {
 			EraseViewsUnlocked(vaddr, size);
 			SetViewUnlocked(vaddr, View {size, offset, false});
-			m_mapping_index.Replace(GpuMappingIndex::Kind::Direct, {vaddr, vaddr + size, false});
+			ReplaceMappingIndexUnlocked(GpuMappingIndex::Kind::Direct, {vaddr, vaddr + size, false});
 		}
 		return ok;
 	}
@@ -636,7 +704,7 @@ public:
 			return false;
 		}
 		std::unique_lock<std::mutex> lock(m_lock);
-		m_mapping_index.Erase(GpuMappingIndex::Kind::Direct, vaddr, vaddr + size);
+		EraseMappingIndexUnlocked(GpuMappingIndex::Kind::Direct, vaddr, vaddr + size);
 		VaSync                      va_sync(*this, lock, !InPrtApertureUnlocked(vaddr, size));
 		const bool                  over_prt = PreSplitNetUnlocked(vaddr, size);
 		// The pre-split's PRT ops stay their own ioctls (see PreSplitNetUnlocked); the view's pieces go out together.
@@ -659,12 +727,18 @@ public:
 			EraseViewsUnlocked(vaddr, size);
 			SetViewUnlocked(vaddr, View {size, offset, true});
 		}
-		// Publish only after the existing page-table wait. Unrelated lookups can proceed while
-		// it waits; a pending/replaced range is not advertised as ready for GPU writes.
-		va_sync.Finish();
+		// Publish only after the page-table wait lands, without holding m_lock during the wait and
+		// while honoring DeferVaSync coalescing. Any intervening erase/remap clips the pending range
+		// so a stale bind cannot resurrect an unbound view.
 		if (ok) {
-			m_mapping_index.Replace(GpuMappingIndex::Kind::Direct, {vaddr, vaddr + size, true});
+			const GpuMappingIndex::Range range {vaddr, vaddr + size, true};
+			if (const uint64_t pt = va_sync.PendingPoint(); pt != 0) {
+				QueuePendingMappingUnlocked(GpuMappingIndex::Kind::Direct, range, pt);
+			} else {
+				ReplaceMappingIndexUnlocked(GpuMappingIndex::Kind::Direct, range);
+			}
 		}
+		va_sync.Finish(true);
 		return ok;
 	}
 
@@ -686,36 +760,85 @@ public:
 			return false;
 		}
 		std::lock_guard<std::mutex> lock(m_lock);
-		const uint64_t end      = offset + size;
-		const bool     coherent = CoherentType(type);
-		auto           it       = m_coherent.lower_bound(offset);
-		if (it != m_coherent.begin() && std::prev(it)->second > offset) {
-			it = std::prev(it);
+		const uint64_t end = offset + size;
+		if (type >= 0 && type < 32) {
+			m_type_seen_mask |= (1u << static_cast<unsigned>(type));
 		}
-		uint64_t covered = 0;
-		for (auto c = it; c != m_coherent.end() && c->first < end; ++c) {
-			covered += std::min(end, c->second) - std::max(offset, c->first);
+		if (m_uswc_cfg.IsSelective()) {
+			const bool want_uswc = m_uswc_cfg.MatchesType(type);
+			SetIntervalUnlocked(m_uswc, offset, end, want_uswc);
+			SetIntervalUnlocked(m_non_uswc, offset, end, !want_uswc);
+			if (!want_uswc && !m_blocks.empty()) {
+				const uint64_t first = offset / BlockSize();
+				const uint64_t last  = std::min<uint64_t>((end - 1) / BlockSize(), m_blocks.size() - 1);
+				for (uint64_t b = first; b <= last; ++b) {
+					if (m_blocks[b].resident && m_blocks[b].bo.uswc) {
+						if (m_uswc_retype_warnings++ < 8) {
+							std::fprintf(stderr,
+							             "GemBacking: warning: resident USWC block %llu re-typed to non-USWC type %d\n",
+							             static_cast<unsigned long long>(b), type);
+						}
+					}
+				}
+			}
 		}
-		if (covered == (coherent ? size : 0)) {
+		const bool coherent = CoherentType(type);
+		if (!SetIntervalUnlocked(m_coherent, offset, end, coherent)) {
 			return false;
 		}
-		while (it != m_coherent.end() && it->first < end) {
-			const auto [s, e] = *it;
-			it                = m_coherent.erase(it);
-			if (s < offset) {
-				m_coherent.emplace(s, offset);
-			}
-			if (e > end) {
-				m_coherent.emplace(end, e);
-			}
-		}
 		if (coherent) {
-			m_coherent.emplace(offset, end);
 			std::fprintf(stderr, "GemBacking: direct memory 0x%llx +0x%llx (type %d) maps coherent (MTYPE %s)\n",
 			             static_cast<unsigned long long>(offset), static_cast<unsigned long long>(size), type,
 			             CoherentMtype() == AMDGPU_VM_MTYPE_RW ? "C_RW_S" : "CC");
 		}
 		return true;
+	}
+
+	// Clears type metadata for an unassigned automatic (AMM) pool reservation so its blocks take
+	// the actual memory_type passed to MapAutomaticMemory rather than the pool's placeholder type 0.
+	void RegisterAutomaticPool(uint64_t offset, uint64_t size) {
+		if (size == 0) {
+			return;
+		}
+		std::lock_guard<std::mutex> lock(m_lock);
+		const uint64_t              end = offset + size;
+		SetIntervalUnlocked(m_coherent, offset, end, false);
+		SetIntervalUnlocked(m_uswc, offset, end, false);
+		SetIntervalUnlocked(m_non_uswc, offset, end, false);
+		SetIntervalUnlocked(m_cpu_read, offset, end, false);
+		SetIntervalUnlocked(m_automatic_pool, offset, end, true);
+	}
+
+	void ClearAutomaticPool(uint64_t offset, uint64_t size) {
+		if (size == 0) {
+			return;
+		}
+		std::lock_guard<std::mutex> lock(m_lock);
+		SetIntervalUnlocked(m_automatic_pool, offset, offset + size, false);
+	}
+
+	// Records backing bytes mapped with PROT_CPU_READ so selective USWC modes (amm/gpu) keep them
+	// write-back cached and garlic mode can report if a resident USWC block is mapped CPU-readable.
+	void NoteCpuRead(uint64_t offset, uint64_t size) {
+		if (size == 0 || !m_uswc_cfg.IsSelective()) {
+			return;
+		}
+		std::lock_guard<std::mutex> lock(m_lock);
+		const uint64_t              end = offset + size;
+		SetIntervalUnlocked(m_cpu_read, offset, end, true);
+		if (!m_blocks.empty()) {
+			const uint64_t first = offset / BlockSize();
+			const uint64_t last  = std::min<uint64_t>((end - 1) / BlockSize(), m_blocks.size() - 1);
+			for (uint64_t b = first; b <= last; ++b) {
+				if (m_blocks[b].resident && m_blocks[b].bo.uswc) {
+					if (m_uswc_cpu_read_warnings++ < 4) {
+						std::fprintf(stderr,
+						             "GemBacking: warning: resident USWC block %llu mapped with PROT_CPU_READ\n",
+						             static_cast<unsigned long long>(b));
+					}
+				}
+			}
+		}
 	}
 
 	// mtypeprotect of a mapped view: backing bytes [offset, offset + size) at `vaddr` take `type`, and the view's GPU
@@ -1151,7 +1274,12 @@ public:
 		}
 		MarkVaStale();
 		RetireBoUnlocked(block.bo);
+		block.bo.uswc  = false;
 		block.resident = false;
+		SetIntervalUnlocked(m_coherent, start, start + block.size, false);
+		SetIntervalUnlocked(m_uswc, start, start + block.size, false);
+		SetIntervalUnlocked(m_non_uswc, start, start + block.size, false);
+		SetIntervalUnlocked(m_cpu_read, start, start + block.size, false);
 		if (index < m_block_resident_count) {
 			m_block_resident[index].store(0, std::memory_order_release);
 		}
@@ -1207,10 +1335,16 @@ public:
 			}
 			any = RegisterExternalUnlocked(s, sz, gpu_write && writable, pending) || any;
 		});
-		va_sync.Finish();
-		for (const auto& range: pending) {
-			m_mapping_index.Replace(GpuMappingIndex::Kind::External, range);
+		if (const uint64_t pt = va_sync.PendingPoint(); pt != 0) {
+			for (const auto& range: pending) {
+				QueuePendingMappingUnlocked(GpuMappingIndex::Kind::External, range, pt);
+			}
+		} else {
+			for (const auto& range: pending) {
+				ReplaceMappingIndexUnlocked(GpuMappingIndex::Kind::External, range);
+			}
 		}
+		va_sync.Finish(true);
 		return any;
 	}
 
@@ -1227,7 +1361,7 @@ public:
 		ClearExternalRangeUnlocked(vaddr, size, pending);
 		MapNetHolesUnlocked(vaddr, size, false); // CloseExternal left the net's holes PRT
 		for (const auto& range: pending) {
-			m_mapping_index.Replace(GpuMappingIndex::Kind::External, range);
+			ReplaceMappingIndexUnlocked(GpuMappingIndex::Kind::External, range);
 		}
 		return true;
 	}
@@ -1599,6 +1733,7 @@ private:
 		uint64_t kfd_handle   = 0;  // the KFD allocation behind `handle` (KFD memory), 0 otherwise
 		uint64_t mmap_offset  = 0;  // an always-valid buffer's DRM mmap offset
 		bool     always_valid = false;
+		bool     uswc         = false;
 	};
 	struct Block {
 		Bo       bo;
@@ -1880,6 +2015,87 @@ private:
 		return state;
 	}
 
+	struct PendingMapping {
+		uint64_t begin    = 0;
+		uint64_t end      = 0;
+		bool     writable = false;
+		uint64_t point    = 0;
+	};
+	using PendingMap = std::map<uint64_t, PendingMapping>;
+
+	PendingMap& PendingForUnlocked(GpuMappingIndex::Kind kind) const {
+		return kind == GpuMappingIndex::Kind::Direct ? m_pending_direct : m_pending_external;
+	}
+	void UpdateHasPendingUnlocked() const {
+		m_has_pending_index.store(!m_pending_direct.empty() || !m_pending_external.empty(),
+		                          std::memory_order_release);
+	}
+	void ErasePendingUnlocked(GpuMappingIndex::Kind kind, uint64_t begin, uint64_t end) const {
+		auto& pending = PendingForUnlocked(kind);
+		if (pending.empty() || begin >= end) {
+			return;
+		}
+		auto it = pending.upper_bound(begin);
+		if (it != pending.begin()) {
+			--it;
+		}
+		bool changed = false;
+		while (it != pending.end() && it->first < end) {
+			const PendingMapping old = it->second;
+			if (old.end <= begin) {
+				++it;
+				continue;
+			}
+			it      = pending.erase(it);
+			changed = true;
+			if (old.begin < begin) {
+				pending.emplace(old.begin, PendingMapping {old.begin, begin, old.writable, old.point});
+			}
+			if (old.end > end) {
+				pending.emplace(end, PendingMapping {end, old.end, old.writable, old.point});
+			}
+		}
+		if (changed) {
+			UpdateHasPendingUnlocked();
+		}
+	}
+	void EraseMappingIndexUnlocked(GpuMappingIndex::Kind kind, uint64_t begin, uint64_t end) const {
+		ErasePendingUnlocked(kind, begin, end);
+		m_mapping_index.Erase(kind, begin, end);
+	}
+	void ReplaceMappingIndexUnlocked(GpuMappingIndex::Kind kind, GpuMappingIndex::Range range) const {
+		ErasePendingUnlocked(kind, range.begin, range.end);
+		m_mapping_index.Replace(kind, range);
+	}
+	void QueuePendingMappingUnlocked(GpuMappingIndex::Kind kind, GpuMappingIndex::Range range, uint64_t point) const {
+		if (range.begin >= range.end) {
+			return;
+		}
+		ErasePendingUnlocked(kind, range.begin, range.end);
+		PendingForUnlocked(kind).emplace(range.begin,
+		                                 PendingMapping {range.begin, range.end, range.writable, point});
+		m_has_pending_index.store(true, std::memory_order_release);
+	}
+	void PublishPendingMappings(uint64_t point) const {
+		if (!m_has_pending_index.load(std::memory_order_acquire)) {
+			return;
+		}
+		std::lock_guard<std::mutex> lock(m_lock);
+		auto                        drain = [&](GpuMappingIndex::Kind kind, PendingMap& pending) {
+			for (auto it = pending.begin(); it != pending.end();) {
+				if (it->second.point <= point) {
+					m_mapping_index.Replace(kind, {it->second.begin, it->second.end, it->second.writable});
+					it = pending.erase(it);
+				} else {
+					++it;
+				}
+			}
+		};
+		drain(GpuMappingIndex::Kind::Direct, m_pending_direct);
+		drain(GpuMappingIndex::Kind::External, m_pending_external);
+		UpdateHasPendingUnlocked();
+	}
+
 	struct VaSync {
 		const GemBacking&             g;
 		const uint64_t                start;
@@ -1889,6 +2105,9 @@ private:
 		VaSync(const GemBacking& b, std::unique_lock<std::mutex>& l, bool wait = true)
 		    : g(b), start(b.m_va_point), on(wait), lock(&l) {}
 		~VaSync() { Finish(true); }
+		[[nodiscard]] uint64_t PendingPoint() const {
+			return (on && g.m_va_syncobj != 0 && g.m_va_point != start) ? g.m_va_point : 0;
+		}
 		void Finish(bool release = false) {
 			if (on && g.m_va_point != start) {
 				const uint64_t point = g.m_va_point;
@@ -1908,6 +2127,7 @@ private:
 				if (release && lock != nullptr && lock->owns_lock()) {
 					lock->unlock();
 					g.WaitVaUpdates(50, point);
+					g.PublishPendingMappings(point);
 				} else {
 					g.WaitVaUpdates();
 				}
@@ -2264,8 +2484,94 @@ private:
 		return true;
 	}
 
+	static bool SetIntervalUnlocked(std::map<uint64_t, uint64_t>& ranges, uint64_t offset, uint64_t end, bool set) {
+		if (offset >= end) {
+			return false;
+		}
+		auto it = ranges.lower_bound(offset);
+		if (it != ranges.begin() && std::prev(it)->second > offset) {
+			it = std::prev(it);
+		}
+		uint64_t covered = 0;
+		for (auto c = it; c != ranges.end() && c->first < end; ++c) {
+			covered += std::min(end, c->second) - std::max(offset, c->first);
+		}
+		const uint64_t size = end - offset;
+		if (covered == (set ? size : 0)) {
+			return false;
+		}
+		while (it != ranges.end() && it->first < end) {
+			const auto [s, e] = *it;
+			it                = ranges.erase(it);
+			if (s < offset) {
+				ranges.emplace(s, offset);
+			}
+			if (e > end) {
+				ranges.emplace(end, e);
+			}
+		}
+		if (set) {
+			uint64_t ns = offset;
+			uint64_t ne = end;
+			auto     hi = ranges.lower_bound(ns);
+			if (hi != ranges.begin()) {
+				auto lo = std::prev(hi);
+				if (lo->second == ns) {
+					ns = lo->first;
+					ranges.erase(lo);
+				}
+			}
+			if (hi != ranges.end() && hi->first == ne) {
+				ne = hi->second;
+				ranges.erase(hi);
+			}
+			ranges.emplace(ns, ne);
+		}
+		return true;
+	}
+
+	static bool RangeOverlapUnlocked(const std::map<uint64_t, uint64_t>& ranges, uint64_t start, uint64_t end) {
+		if (ranges.empty() || start >= end) {
+			return false;
+		}
+		auto it = ranges.lower_bound(start);
+		if (it != ranges.begin() && std::prev(it)->second > start) {
+			return true;
+		}
+		return it != ranges.end() && it->first < end;
+	}
+
+	static bool RangeCoveredUnlocked(const std::map<uint64_t, uint64_t>& ranges, uint64_t start, uint64_t end) {
+		if (ranges.empty() || start >= end) {
+			return false;
+		}
+		auto it = ranges.lower_bound(start);
+		if (it != ranges.begin() && std::prev(it)->second > start) {
+			it = std::prev(it);
+		}
+		uint64_t at = start;
+		for (; it != ranges.end() && it->first <= at && at < end; ++it) {
+			at = std::max(at, it->second);
+		}
+		return at >= end;
+	}
+
+	bool ShouldBlockUseUswcUnlocked(uint64_t start, uint64_t size) const {
+		const uint64_t end = start + size;
+		switch (m_uswc_cfg.mode) {
+			case UswcConfig::Mode::Off: return false;
+			case UswcConfig::Mode::All: return true;
+			case UswcConfig::Mode::Types:
+				return RangeOverlapUnlocked(m_uswc, start, end) && !RangeOverlapUnlocked(m_non_uswc, start, end);
+			case UswcConfig::Mode::AmmGpu:
+				return RangeOverlapUnlocked(m_uswc, start, end) && !RangeOverlapUnlocked(m_non_uswc, start, end) &&
+				       !RangeOverlapUnlocked(m_cpu_read, start, end) && RangeCoveredUnlocked(m_automatic_pool, start, end);
+		}
+		return false;
+	}
+
 	// A block's buffer: always valid with AlwaysValidWanted() (no dma-buf), otherwise CreateBo.
-	bool CreateBlockBo(uint64_t size, Bo* out) const {
+	bool CreateBlockBo(uint64_t size, Bo* out, bool uswc = false) const {
 		if (!AlwaysValidWanted() || m_kfd_memory) {
 			return CreateBo(size, out);
 		}
@@ -2275,13 +2581,6 @@ private:
 		c.in.alignment    = 2ull * 1024 * 1024;
 		c.in.domains      = AMDGPU_GEM_DOMAIN_GTT;
 		c.in.domain_flags = AMDGPU_GEM_CREATE_VM_ALWAYS_VALID;
-		// KYTY_NATIVE_GPU_BO_USWC=1 (experiment): write-combined for the CPU, so the GPU reaches the
-		// block without snooping the CPU's caches, as the PS5 GPU reaches its "Garlic" memory. A cached
-		// GTT buffer is snooped on every GPU access.
-		static const bool uswc = [] {
-			const char* v = std::getenv("KYTY_NATIVE_GPU_BO_USWC");
-			return v != nullptr && v[0] == '1';
-		}();
 		if (uswc) {
 			c.in.domain_flags |= AMDGPU_GEM_CREATE_CPU_GTT_USWC;
 		}
@@ -2302,6 +2601,7 @@ private:
 		out->handle       = c.out.handle;
 		out->mmap_offset  = m.out.addr_ptr;
 		out->always_valid = true;
+		out->uswc         = uswc;
 		return true;
 	}
 
@@ -2631,7 +2931,7 @@ private:
 
 	// Forgets views in [vaddr, vaddr + size), keeping the parts of straddling views outside it.
 	void EraseViewsUnlocked(uint64_t vaddr, uint64_t size) {
-		m_mapping_index.Erase(GpuMappingIndex::Kind::Direct, vaddr, vaddr + size);
+		EraseMappingIndexUnlocked(GpuMappingIndex::Kind::Direct, vaddr, vaddr + size);
 		const uint64_t                            end = vaddr + size;
 		std::vector<std::pair<uint64_t, View>>    keep;
 		auto                                      it = m_views.upper_bound(vaddr);
@@ -2891,8 +3191,9 @@ private:
 	bool PromoteBlockUnlocked(uint64_t index, bool exportable = false) {
 		Block&         block = m_blocks[index];
 		const uint64_t start = index * BlockSize();
+		const bool     want_uswc = !exportable && ShouldBlockUseUswcUnlocked(start, block.size);
 		Bo             bo;
-		if (!(exportable ? CreateBo(block.size, &bo) : CreateBlockBo(block.size, &bo))) {
+		if (!(exportable ? CreateBo(block.size, &bo) : CreateBlockBo(block.size, &bo, want_uswc))) {
 			return false;
 		}
 		uint8_t* bo_cpu   = MapBoWhole(bo, block.size);
@@ -3001,8 +3302,14 @@ private:
 		}
 		m_resident_bytes += block.size;
 		m_touched_bytes += touched;
-		std::fprintf(stderr, "GemBacking: block %llu resident (%llu KiB written by the CPU), %llu MiB of guest memory in GTT\n",
-		             static_cast<unsigned long long>(index), static_cast<unsigned long long>(touched >> 10u),
+		if (bo.uswc) {
+			m_uswc_blocks_created++;
+		} else {
+			m_wb_blocks_created++;
+		}
+		std::fprintf(stderr, "GemBacking: block %llu resident%s (%llu KiB written by the CPU), %llu MiB of guest memory in GTT\n",
+		             static_cast<unsigned long long>(index), bo.uswc ? " [USWC]" : "",
+		             static_cast<unsigned long long>(touched >> 10u),
 		             static_cast<unsigned long long>(m_resident_bytes / (1024 * 1024)));
 		return true;
 	}
@@ -3297,7 +3604,7 @@ private:
 			if (it->second.end > vaddr) {
 				// CloseExternal frees the entire old buffer, including any surviving tails.
 				// Invalidate it before that operation; publish re-registered tails with the caller.
-				m_mapping_index.Erase(GpuMappingIndex::Kind::External, it->first, it->second.end);
+				EraseMappingIndexUnlocked(GpuMappingIndex::Kind::External, it->first, it->second.end);
 				overlapping.emplace_back(it->first, it->second);
 				it = m_external.erase(it);
 			} else {
@@ -3408,8 +3715,21 @@ private:
 	// For each block, the guest VAs of the views that map some of its bytes (IndexViewUnlocked), so promoting a
 	// block visits its own views, not all of them: a title maps tens of thousands of views.
 	std::vector<std::vector<uint64_t>> m_block_views;
-	std::map<uint64_t, uint64_t>  m_coherent;  // backing ranges of coherent memory types: start -> end
-	GpuMappingIndex              m_mapping_index; // read-only queries never acquire m_lock
+	std::map<uint64_t, uint64_t>  m_coherent;       // backing ranges of coherent memory types: start -> end
+	UswcConfig                    m_uswc_cfg = DefaultUswcConfig();
+	std::map<uint64_t, uint64_t>  m_uswc;           // backing ranges typed for USWC (Garlic)
+	std::map<uint64_t, uint64_t>  m_non_uswc;       // backing ranges typed non-USWC (Onion / C_SHARED)
+	std::map<uint64_t, uint64_t>  m_cpu_read;       // backing ranges mapped with PROT_CPU_READ
+	std::map<uint64_t, uint64_t>  m_automatic_pool; // backing ranges belonging to AMM automatic pools
+	uint32_t                      m_type_seen_mask         = 0;
+	uint64_t                      m_uswc_blocks_created    = 0;
+	uint64_t                      m_wb_blocks_created      = 0;
+	uint64_t                      m_uswc_retype_warnings   = 0;
+	uint64_t                      m_uswc_cpu_read_warnings = 0;
+	mutable GpuMappingIndex       m_mapping_index;    // read-only queries never acquire m_lock
+	mutable PendingMap            m_pending_direct;   // BindView ranges awaiting WaitVaUpdates
+	mutable PendingMap            m_pending_external; // BindExternal ranges awaiting WaitVaUpdates
+	mutable std::atomic<bool>     m_has_pending_index {false};
 	Bo                            m_dummy;     // GPU target of every non-resident block
 	uint8_t*                      m_dummy_cpu = nullptr;
 	static inline std::atomic<uint32_t> s_promoting {0}; // blocks being moved right now

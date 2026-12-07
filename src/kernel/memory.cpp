@@ -2906,7 +2906,12 @@ int AllocateDirectMemory(int64_t search_start, int64_t search_end, size_t len, s
 	LogDirectMemory(automatic ? "automatic" : "allocate", addr, len, memory_type, static_cast<int64_t>(len));
 #if KYTY_GEM_BACKING_SUPPORTED
 	if (auto* gem = GetGemBacking(); gem != nullptr) {
-		gem->SetMemoryType(addr, len, memory_type);
+		if (automatic) {
+			gem->RegisterAutomaticPool(addr, len);
+		} else {
+			gem->ClearAutomaticPool(addr, len);
+			gem->SetMemoryType(addr, len, memory_type);
+		}
 		// PS5 residency: direct memory is the GPU's from its allocation (KYTY_NATIVE_GPU_RESIDENCY=alloc).
 		if (Libs::Graphics::NativeGpu::GemBacking::ResidencyAtAlloc() && (!automatic || AutomaticPoolEager())) {
 			PromoteDirectMemory(gem, addr, len);
@@ -3107,9 +3112,12 @@ static int MapDirectMemory(void** addr, size_t len, int prot, int flags,
 #if KYTY_GEM_BACKING_SUPPORTED
 	// A map with a type re-types the direct memory it maps, as the PS5 keeps the type with the memory: its GPU
 	// mapping takes that type's MTYPE (one without a type keeps what the memory has).
-	if (type != -1) {
-		if (auto* gem = GetGemBacking(); gem != nullptr) {
+	if (auto* gem = GetGemBacking(); gem != nullptr) {
+		if (type != -1) {
 			gem->SetMemoryType(static_cast<uint64_t>(direct_memory_start), len, memory_type);
+		}
+		if ((prot & PROT_CPU_READ) != 0) {
+			gem->NoteCpuRead(static_cast<uint64_t>(direct_memory_start), len);
 		}
 	}
 #endif
@@ -3220,6 +3228,9 @@ int MapAutomaticMemory(uint64_t vaddr, size_t size, int type, int prot) {
 			return KERNEL_ERROR_EAGAIN;
 		}
 	}
+#if KYTY_GEM_BACKING_SUPPORTED
+	Libs::Graphics::NativeGpu::GemBacking::DeferVaSync defer_va(GetGemBacking());
+#endif
 	const int result = ReplaceFixedRangeWithReserved(vaddr, size);
 	if (result != OK) {
 		std::lock_guard state(g_memory_state_mutex);
@@ -3227,28 +3238,30 @@ int MapAutomaticMemory(uint64_t vaddr, size_t size, int type, int prot) {
 		return result;
 	}
 	// The pieces map into the validated reservation.
-#if KYTY_GEM_BACKING_SUPPORTED
-	Libs::Graphics::NativeGpu::GemBacking::DeferVaSync defer_va(GetGemBacking());
-#endif
 	uint64_t mapped = 0;
 	for (const auto& [offset, length]: ranges) {
 		void* address = reinterpret_cast<void*>(vaddr + mapped);
 #if KYTY_GEM_BACKING_SUPPORTED
 		// The pool's pages become resident as AMM first maps them, with the allocation's residency (no map budget).
-		if (auto* gem = GetGemBacking(); gem != nullptr && Libs::Graphics::NativeGpu::GemBacking::ResidencyAtAlloc() &&
-		                                 !AutomaticPoolEager()) {
-			const uint64_t block_size = Libs::Graphics::NativeGpu::GemBacking::BlockSize();
-			bool           needs_promote = false;
-			for (uint64_t b = offset / block_size; b <= (offset + length - 1) / block_size; ++b) {
-				if (!gem->IsBlockResident(b)) {
-					needs_promote = true;
-					break;
+		if (auto* gem = GetGemBacking(); gem != nullptr) {
+			gem->SetMemoryType(offset, length, type);
+			if ((prot & PROT_CPU_READ) != 0) {
+				gem->NoteCpuRead(offset, length);
+			}
+			if (Libs::Graphics::NativeGpu::GemBacking::ResidencyAtAlloc() && !AutomaticPoolEager()) {
+				const uint64_t block_size    = Libs::Graphics::NativeGpu::GemBacking::BlockSize();
+				bool           needs_promote = false;
+				for (uint64_t b = offset / block_size; b <= (offset + length - 1) / block_size; ++b) {
+					if (!gem->IsBlockResident(b)) {
+						needs_promote = true;
+						break;
+					}
 				}
+				if (needs_promote) {
+					MaybeDemoteUnusedAutomaticBlocks(ReadHostMemAvailableBytesCached() < (uint64_t {2048} << 20u));
+				}
+				PromoteDirectMemory(gem, offset, length);
 			}
-			if (needs_promote) {
-				MaybeDemoteUnusedAutomaticBlocks(ReadHostMemAvailableBytesCached() < (uint64_t {2048} << 20u));
-			}
-			PromoteDirectMemory(gem, offset, length);
 		}
 #endif
 		EXIT_IF(MapDirectMemory(&address, length, prot, 0x10, static_cast<int64_t>(offset),
@@ -4252,6 +4265,9 @@ int KYTY_SYSV_ABI KernelMemoryPoolCommit(void* addr, size_t len, int type, int p
 			// The committed pages take the commit's type, for the GPU too (MapDirectMemory).
 			if (auto* gem = GetGemBacking(); gem != nullptr) {
 				gem->SetMemoryType(mapping.phys_addr, mapping.size, type);
+				if ((prot & PROT_CPU_READ) != 0) {
+					gem->NoteCpuRead(mapping.phys_addr, mapping.size);
+				}
 			}
 #endif
 			if (!g_guest_address_space->MapBacking(mapping.vaddr, mapping.size, mapping.phys_addr,
