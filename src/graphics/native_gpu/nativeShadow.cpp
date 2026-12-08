@@ -4483,7 +4483,8 @@ public:
 	// cp-shadow-hang-fatal), the release goes on until `deadline` (NowSecShadow seconds; 0: 2 s) and `each_round` runs
 	// after every round (the watchdog's wave kill). Exit mode keeps the order every title was verified with (KFD
 	// first), unless KYTY_NATIVE_GPU_STOP_KFD_PARALLEL=1. True when the gfx rings were idle at the end.
-	bool StopGpu(const char* why, StopMode mode = StopMode::Exit, double deadline = 0.0, const std::function<void()>& each_round = {}) {
+	bool StopGpu(const char* why, StopMode mode = StopMode::Exit, double deadline = 0.0, const std::function<void()>& each_round = {},
+	             std::string* stop_summary = nullptr) {
 #if KYTY_GEM_BACKING_SUPPORTED
 		std::lock_guard<std::mutex> once(m_stop_mutex);
 		if (m_stopped || m_submitter == nullptr || !m_enabled) {
@@ -4512,13 +4513,20 @@ public:
 		static const bool kfd_parallel_env = EnvOn("KYTY_NATIVE_GPU_STOP_KFD_PARALLEL");
 		const bool        kfd_parallel     = watch || kfd_parallel_env;
 		uint32_t          kfd              = 0;
+		auto              kfd_done         = std::make_shared<std::atomic<bool>>(!kfd_parallel);
+		auto              kfd_count        = std::make_shared<std::atomic<uint32_t>>(0);
+		auto              kfd_ms           = std::make_shared<std::atomic<double>>(0.0);
 		if (kfd_parallel) {
-			// Process exit destroys whatever this thread has not got to yet, the same way.
+			// Destroy KFD queues alongside releasing the gfx ring so we meet the gfx deadline, then wait
+			// briefly after gfx goes idle so _exit() does not tear down live KFD queues mid-ioctl.
 			NativeSubmitter* submitter = m_submitter;
-			std::thread([submitter, t0] {
-				const uint32_t n = submitter->DestroyKfdQueues();
-				std::fprintf(stderr, "native shadow: stop: %u KFD queues destroyed in %.1f ms (beside the gfx release)\n", n,
-				             (NowSecShadow() - t0) * 1e3);
+			std::thread([submitter, t0, kfd_done, kfd_count, kfd_ms] {
+				const uint32_t n  = submitter->DestroyKfdQueues();
+				const double   ms = (NowSecShadow() - t0) * 1e3;
+				kfd_count->store(n, std::memory_order_relaxed);
+				kfd_ms->store(ms, std::memory_order_relaxed);
+				kfd_done->store(true, std::memory_order_release);
+				std::fprintf(stderr, "native shadow: stop: %u KFD queues destroyed in %.1f ms (beside the gfx release)\n", n, ms);
 				std::fflush(stderr);
 			}).detach();
 		} else {
@@ -4564,11 +4572,12 @@ public:
 			}
 			m_gem->WriteGuest(w.addr, &v, w.wide ? 8 : 4);
 		};
-		uint32_t released  = 0;
-		uint32_t gl2_flush = 0;
-		uint32_t flushed_at = 0; // the count of releases the last invalidate has covered
-		uint32_t rounds    = 0;
-		bool     idle      = false;
+		uint32_t    released   = 0;
+		uint32_t    gl2_flush  = 0;
+		uint32_t    flushed_at = 0; // the count of releases the last invalidate has covered
+		uint32_t    rounds     = 0;
+		bool        idle       = false;
+		std::string first_wait;
 		for (;;) {
 			idle = m_submitter->CsIdle(0.0);
 			if (idle || NowSecShadow() > until) {
@@ -4595,6 +4604,13 @@ public:
 					}
 					const uint64_t v = SatisfyingValue(w, cur);
 					write_word(w, v);
+					if (released == 0) {
+						char wbuf[192];
+						std::snprintf(wbuf, sizeof(wbuf), "slot=%u addr=0x%llx (%s func=%u ref=0x%llx cur=0x%llx)", e.slot,
+						              static_cast<unsigned long long>(w.addr), w.wide ? "64" : "32", w.function,
+						              static_cast<unsigned long long>(w.ref), static_cast<unsigned long long>(cur));
+						first_wait = wbuf;
+					}
 					if (released++ < 16) {
 						std::fprintf(stderr, "native shadow: stop: ring slot %u waits on 0x%llx (%s, func %u, ref 0x%llx): held 0x%llx, released\n",
 						             e.slot, static_cast<unsigned long long>(w.addr), w.wide ? "64-bit" : "32-bit", w.function,
@@ -4611,13 +4627,38 @@ public:
 			nanosleep(&nap, nullptr);
 		}
 		m_stop_idle = idle;
+		const double gfx_ms = (NowSecShadow() - t0) * 1e3;
+		if (kfd_parallel && !kfd_done->load(std::memory_order_acquire)) {
+			const double kfd_wait_until = NowSecShadow() + 0.5;
+			while (!kfd_done->load(std::memory_order_acquire) && NowSecShadow() < kfd_wait_until) {
+				struct timespec nap = {0, 2000000};
+				nanosleep(&nap, nullptr);
+			}
+		}
+		const bool kfd_finished = kfd_done->load(std::memory_order_acquire);
+		if (kfd_parallel && kfd_finished) {
+			kfd = kfd_count->load(std::memory_order_relaxed);
+		}
 		std::fprintf(stderr,
 		             "native shadow: stop (%s): %s%s, %u unfinished segments with GPU waits, %u guest waits released, rings %s after "
 		             "%.0f ms\n",
-		             why, kfd_parallel ? "KFD queues destroyed beside it" : (std::to_string(kfd) + " KFD queues destroyed in " +
-		                                                                     std::to_string(static_cast<int>((t_kfd - t0) * 1e3)) + " ms").c_str(),
-		             stream_ended ? ", stream chain ended" : "", unfinished, released, idle ? "idle" : "STILL BUSY",
-		             (NowSecShadow() - t0) * 1e3);
+		             why,
+		             kfd_parallel
+		                 ? (kfd_finished ? (std::to_string(kfd) + " KFD queues destroyed in " +
+		                                    std::to_string(static_cast<int>(kfd_ms->load(std::memory_order_relaxed))) + " ms (parallel)")
+		                                 : std::string("KFD queue destroy STILL RUNNING after 500 ms"))
+		                       .c_str()
+		                 : (std::to_string(kfd) + " KFD queues destroyed in " + std::to_string(static_cast<int>((t_kfd - t0) * 1e3)) + " ms")
+		                       .c_str(),
+		             stream_ended ? ", stream chain ended" : "", unfinished, released, idle ? "idle" : "STILL BUSY", gfx_ms);
+		if (stop_summary != nullptr) {
+			char sbuf[384];
+			std::snprintf(sbuf, sizeof(sbuf),
+			              "gfx=%s (%.0f ms) kfd=%s (%u) stream_ended=%d unfinished=%u released=%u gl2_flush=%u%s%s",
+			              idle ? "idle" : "busy", gfx_ms, kfd_finished ? "done" : "pending", kfd, stream_ended ? 1 : 0, unfinished, released,
+			              gl2_flush, first_wait.empty() ? "" : " first_wait=", first_wait.c_str());
+			*stop_summary = sbuf;
+		}
 		if (gl2_flush != 0) {
 			std::fprintf(stderr, "native shadow: stop: GL2 invalidated %u times for the releases\n", gl2_flush);
 		}
@@ -4640,6 +4681,7 @@ public:
 		(void)mode;
 		(void)deadline;
 		(void)each_round;
+		(void)stop_summary;
 		return true;
 #endif
 	}
@@ -4716,7 +4758,7 @@ public:
 	// with the optional wave kill (L2) once L1 has had KYTY_NATIVE_GPU_WATCH_L1_MS; if the rings are still busy and amdgpu
 	// has not reset our job already (`reset_seen`), a last line on where the CP stands (L3) and a wait for amdgpu's reset;
 	// then gpu-fault.txt and _exit. A hung title dies, the board lives: amdgpu never resets anything when L1 or L2 work.
-	[[noreturn]] void StopAndExit(const std::string& trigger, double deadline, bool reset_seen) {
+	[[noreturn]] void StopAndExit(const std::string& trigger, double deadline, bool reset_seen, const std::string& detail = {}) {
 #if KYTY_GEM_BACKING_SUPPORTED
 		const double t0       = NowSecShadow();
 		uint32_t     kills    = 0;
@@ -4756,7 +4798,8 @@ public:
 			}
 			std::fprintf(stderr, "native watch: L2: waves of VMID %u killed (attempt %u, %d) at %.0f ms\n", vmid, kills, r, (now - t0) * 1e3);
 		};
-		const bool idle = StopGpu(("watch: " + trigger).c_str(), StopMode::Watch, deadline, each_round);
+		std::string stop_summary;
+		const bool  idle    = StopGpu(("watch: " + trigger).c_str(), StopMode::Watch, deadline, each_round, &stop_summary);
 		const char* outcome = idle ? "stopped" : "NOT stopped";
 		if (!idle && !reset_seen) {
 			// L3: the CP's last packet headers, read once (each read shifts its 8-entry history). A WAIT_REG_MEM header
@@ -4785,15 +4828,19 @@ public:
 				nanosleep(&nap, nullptr);
 			}
 		}
-		WriteGpuFault(trigger, outcome);
-		std::fprintf(stderr, "native watch: %s: title's GPU work %s, exit %d\n", trigger.c_str(), outcome, m_watch_exit_code);
+		WriteGpuFault(trigger, outcome, detail, stop_summary, kills);
+		std::fprintf(stderr, "native watch: %s: title's GPU work %s (sq_kills=%u, %s), exit %d\n", trigger.c_str(), outcome, kills,
+		             stop_summary.c_str(), m_watch_exit_code);
 		std::fflush(stderr);
 		std::fflush(stdout);
+		::fsync(STDERR_FILENO);
+		::fsync(STDOUT_FILENO);
 		::_exit(m_watch_exit_code);
 #else
 		(void)trigger;
 		(void)deadline;
 		(void)reset_seen;
+		(void)detail;
 		::_exit(m_watch_exit_code);
 #endif
 	}
@@ -4819,7 +4866,8 @@ public:
 
 	// ~/.local/share/KytyPS5-Native/data/gpu-fault.txt (XDG_DATA_HOME honoured), for the Decky plugin and the run
 	// wrapper: what stopped the title, when, which one, and how the stop went.
-	void WriteGpuFault(const std::string& trigger, const char* outcome) const {
+	void WriteGpuFault(const std::string& trigger, const char* outcome, const std::string& detail = {},
+	                   const std::string& summary = {}, uint32_t sq_kills = 0) const {
 		const char* xdg  = std::getenv("XDG_DATA_HOME");
 		const char* home = std::getenv("HOME");
 		std::string dir  = xdg != nullptr && xdg[0] != '\0' ? std::string(xdg) : (home != nullptr ? std::string(home) + "/.local/share" : std::string());
@@ -4834,6 +4882,15 @@ public:
 			std::strftime(when, sizeof(when), "%Y-%m-%d %H:%M:%S", std::localtime(&now));
 			std::fprintf(f, "trigger: %s\ntime: %s\ntitle: %s\nstop: %s\nexit: %d\n", trigger.c_str(), when, m_title_id.c_str(), outcome,
 			             m_watch_exit_code);
+			if (!detail.empty()) {
+				std::fprintf(f, "detail: %s\n", detail.c_str());
+			}
+			std::fprintf(f, "sq_kills: %u\n", sq_kills);
+			if (!summary.empty()) {
+				std::fprintf(f, "summary: %s\n", summary.c_str());
+			}
+			std::fflush(f);
+			::fsync(fileno(f));
 			std::fclose(f);
 		} else {
 			std::fprintf(stderr, "native watch: %s not written (%s)\n", path.c_str(), std::strerror(errno));
@@ -5007,7 +5064,7 @@ public:
 			}
 			std::fflush(stderr);
 			const bool reset = trig == WatchTrigger::Reset;
-			StopAndExit(WatchTriggerName(trig), reset || !std::isfinite(deadline) ? NowSecShadow() + 2.0 : deadline, reset);
+			StopAndExit(WatchTriggerName(trig), reset || !std::isfinite(deadline) ? NowSecShadow() + 2.0 : deadline, reset, detail);
 		}
 #endif
 	}
