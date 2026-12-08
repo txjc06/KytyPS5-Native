@@ -102,6 +102,18 @@ FetchContent_Declare(
 	GIT_SHALLOW FALSE
 	SOURCE_SUBDIR build/cmake
 )
+# KYL4 archives (the ZArchive layout with LZ4 blocks): decoded with system liblz4.
+# Plain zstd archives read as before either way.
+set(kyty_zarchive_lz4_default OFF)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+	set(kyty_zarchive_lz4_default ON)
+endif()
+option(KYTY_ZARCHIVE_LZ4 "Read KYL4 (LZ4) ZArchives" ${kyty_zarchive_lz4_default})
+set(kyty_zarchive_kyl4_patch "")
+if(KYTY_ZARCHIVE_LZ4)
+	set(kyty_zarchive_kyl4_patch COMMAND "${GIT_EXECUTABLE}" apply --ignore-whitespace
+		"${CMAKE_CURRENT_SOURCE_DIR}/patches/zarchive-kyl4.patch")
+endif()
 FetchContent_Declare(
 	zarchive_source
 	GIT_REPOSITORY https://github.com/Exzap/ZArchive.git
@@ -109,6 +121,7 @@ FetchContent_Declare(
 	GIT_SHALLOW FALSE
 	PATCH_COMMAND "${GIT_EXECUTABLE}" apply --ignore-whitespace
 		"${CMAKE_CURRENT_SOURCE_DIR}/patches/zarchive-reader.patch"
+		${kyty_zarchive_kyl4_patch}
 	SOURCE_SUBDIR kyty-library-only
 )
 FetchContent_MakeAvailable(zstd zarchive_source)
@@ -128,6 +141,12 @@ add_library(ZArchive::zarchive ALIAS zarchive)
 target_include_directories(zarchive SYSTEM PUBLIC "${zarchive_source_SOURCE_DIR}/include")
 target_include_directories(zarchive PRIVATE "${zstd_SOURCE_DIR}/lib")
 target_link_libraries(zarchive PRIVATE libzstd_static)
+if(KYTY_ZARCHIVE_LZ4)
+	find_path(KYTY_LZ4_INCLUDE_DIR NAMES lz4.h REQUIRED)
+	find_library(KYTY_LZ4_LIBRARY NAMES lz4 REQUIRED)
+	target_include_directories(zarchive PRIVATE "${KYTY_LZ4_INCLUDE_DIR}")
+	target_link_libraries(zarchive PRIVATE "${KYTY_LZ4_LIBRARY}")
+endif()
 target_compile_features(zarchive PRIVATE cxx_std_20)
 if(MSVC)
 	target_compile_options(zarchive PRIVATE /W0)

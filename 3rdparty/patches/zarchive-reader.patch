@@ -9,9 +9,65 @@
  			}
  		};
  
+--- a/include/zarchive/zarchivereader.h
++++ b/include/zarchive/zarchivereader.h
+@@ -5,6 +5,7 @@
+ #include <string_view>
+ #include <unordered_map>
+ #include <mutex>
++#include <condition_variable>
+ 
+ #include <filesystem>
+ #include <fstream>
+@@ -50,9 +51,15 @@
+ 		// linked-list for LRU
+ 		CacheBlock* prev;
+ 		CacheBlock* next;
++		// Kyty: blocks load outside the lock; a pinned or loading block is never recycled
++		uint32_t pins;
++		bool loading;
+ 	};
+ 
+-	std::mutex m_accessMutex;
++	std::mutex m_accessMutex; // Kyty: guards the cache only; reads and decompression run in parallel
++	std::condition_variable m_blockLoaded;
++	std::mutex m_fileMutex; // the ifstream fallback when the archive has no descriptor for pread
++	int m_fd = -1;
+ 
+ 	std::vector<uint8_t> m_cacheDataBuffer;
+ 	std::vector<CacheBlock> m_cacheBlocks;
+@@ -69,6 +76,13 @@
+ 	void RegisterBlock(CacheBlock* block, uint64_t blockIndex);
+ 	void UnregisterBlock(CacheBlock* block);
+ 	bool LoadBlock(CacheBlock* block);
++	bool ReadBlock(uint64_t blockIndex, uint8_t* output); // thread-safe: pread and a per-thread ZSTD context
++	bool ReadRaw(uint64_t offset, void* buffer, uint32_t size);
++	bool BlockSpan(uint64_t blockIndex, uint64_t* offsetOut, uint32_t* sizeOut) const; // Kyty
++	bool ReadBlocks(uint64_t firstBlock, uint32_t count, uint8_t* output); // Kyty: one pread for a run of whole blocks
++	static bool CoalesceWanted(); // Kyty
++	CacheBlock* AcquireBlock(uint64_t blockIndex);
++	void ReleaseBlock(CacheBlock* block);
+ 
+ 	static std::string_view GetName(const std::vector<uint8_t>& nameTable, uint32_t nameOffset);
+ 
 --- a/src/zarchivereader.cpp
 +++ b/src/zarchivereader.cpp
-@@ -14,6 +14,7 @@
+@@ -1,7 +1,14 @@
++#include <cstdlib>
++#include <cstdio>
+ #include "zarchive/zarchivereader.h"
+ #include "zarchive/zarchivecommon.h"
+ 
+ #include <fstream>
++#include <vector>
++#if !defined(_WIN32)
++#include <fcntl.h>
++#include <unistd.h>
++#endif
+ 
+ #include <zstd.h>
+ #include <cassert>
+@@ -14,6 +21,7 @@
  
  static bool _ifstream_readBytes(std::ifstream& file, uint64_t offset, void* buffer, uint32_t size)
  {
@@ -19,7 +75,7 @@
  	file.seekg(offset, std::ios_base::beg);
  	file.read((char*)buffer, size);
  	return file.gcount() == size;
-@@ -80,9 +81,27 @@
+@@ -80,13 +88,46 @@
  	// verify file tree
  	if (fileTree[0].IsFile())
  		return nullptr; // first entry must be root directory
@@ -49,16 +105,99 @@
  	// read meta data
  	// todo
  
-@@ -238,7 +257,7 @@
+ 	ZArchiveReader* cfs = new ZArchiveReader(std::move(file), std::move(offsetRecords), std::move(nameTable), std::move(fileTree), footer.sectionCompressedData.offset, footer.sectionCompressedData.size);
++#if !defined(_WIN32)
++	// Kyty: a descriptor of its own for pread, so blocks load on several threads at once
++	cfs->m_fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
++	// Kyty: no readahead. Reads are 64 KiB blocks at scattered offsets (or runs of them, read whole below): readahead
++	// after each filled a slow NVMe link (the BC-250's PCIe 2.0 x2, ~830 MB/s) mostly with bytes nobody read.
++	// KYTY_ZAR_READAHEAD=1 keeps it.
++	{
++		const char* v = std::getenv("KYTY_ZAR_READAHEAD");
++		const bool readahead = v != nullptr && v[0] == '1';
++		if (cfs->m_fd >= 0 && !readahead)
++			::posix_fadvise(cfs->m_fd, 0, 0, POSIX_FADV_RANDOM);
++		std::fprintf(stderr, "ZArchiveReader: %s: readahead %s, whole-block runs %s (KYTY_ZAR_READAHEAD, KYTY_ZAR_COALESCE)\n",
++		             path.filename().string().c_str(), readahead ? "on" : "off", CoalesceWanted() ? "in one pread" : "block by block");
++	}
++#endif
+ 	return cfs;
+ }
+ 
+@@ -97,7 +138,7 @@
+ 	m_blockCount = (uint64_t)m_offsetRecords.size() * _ZARCHIVE::ENTRIES_PER_OFFSETRECORD;
+ 	m_blockDecompressionBuffer.resize(_ZARCHIVE::COMPRESSED_BLOCK_SIZE);
+ 	// init cache
+-	uint64_t cacheSize = 1024 * 1024 * 4; // 4MiB
++	uint64_t cacheSize = 1024 * 1024 * 16; // 16MiB (Kyty: several readers share it)
+ 	if ((cacheSize % _ZARCHIVE::COMPRESSED_BLOCK_SIZE) != 0)
+ 		cacheSize += (_ZARCHIVE::COMPRESSED_BLOCK_SIZE - (cacheSize % _ZARCHIVE::COMPRESSED_BLOCK_SIZE));
+ 	m_cacheDataBuffer.resize(cacheSize);
+@@ -110,6 +151,8 @@
+ 	{
+ 		m_cacheBlocks[i].blockIndex = 0xFFFFFFFFFFFFFFFF;
+ 		m_cacheBlocks[i].data = m_cacheDataBuffer.data() + i * _ZARCHIVE::COMPRESSED_BLOCK_SIZE;
++		m_cacheBlocks[i].pins = 0;
++		m_cacheBlocks[i].loading = false;
+ 		m_cacheBlocks[i].prev = prevBlock;
+ 		m_cacheBlocks[i].next = m_cacheBlocks.data() + i + 1;
+ 		prevBlock = m_cacheBlocks.data() + i;
+@@ -119,6 +162,10 @@
+ 
+ ZArchiveReader::~ZArchiveReader()
+ {
++#if !defined(_WIN32)
++	if (m_fd >= 0)
++		::close(m_fd);
++#endif
+ 
+ }
+ 
+@@ -218,7 +265,7 @@
+ {
+ 	if (nodeHandle >= m_fileTree.size())
+ 		return 0;
+-	std::unique_lock<std::mutex> _lock(m_accessMutex);
++	// Kyty: the file tree and offset records never change after opening, so only the cache takes the lock
+ 	auto& file = m_fileTree.at(nodeHandle);
+ 	if (!file.IsFile())
+ 		return 0;
+@@ -236,10 +283,30 @@
+ 		uint64_t blockIdx = rawReadOffset / _ZARCHIVE::COMPRESSED_BLOCK_SIZE;
+ 		uint32_t blockOffset = (uint32_t)(rawReadOffset % _ZARCHIVE::COMPRESSED_BLOCK_SIZE);
  		uint32_t stepSize = std::min<uint32_t>(remainingBytes, _ZARCHIVE::COMPRESSED_BLOCK_SIZE - blockOffset);
- 		CacheBlock* block = GetCachedBlock(blockIdx);
- 		if (!block)
+-		CacheBlock* block = GetCachedBlock(blockIdx);
+-		if (!block)
 -			return 0;
-+			return bytesToRead - remainingBytes;
- 		std::memcpy(bufferU8, block->data + blockOffset, stepSize);
+-		std::memcpy(bufferU8, block->data + blockOffset, stepSize);
++		if (blockOffset == 0 && stepSize == _ZARCHIVE::COMPRESSED_BLOCK_SIZE)
++		{
++			// Kyty: a run of whole blocks, whose compressed bytes are contiguous: one pread for all of them
++			uint64_t run = std::min<uint64_t>(remainingBytes / _ZARCHIVE::COMPRESSED_BLOCK_SIZE, 64);
++			if (run > 1 && CoalesceWanted() && ReadBlocks(blockIdx, (uint32_t)run, bufferU8))
++			{
++				const uint64_t n = run * _ZARCHIVE::COMPRESSED_BLOCK_SIZE;
++				rawReadOffset += n;
++				remainingBytes -= n;
++				bufferU8 += n;
++				continue;
++			}
++			// a whole block: straight into the caller's buffer, without the cache
++			if (!ReadBlock(blockIdx, bufferU8))
++				return bytesToRead - remainingBytes;
++		}
++		else
++		{
++			CacheBlock* block = AcquireBlock(blockIdx);
++			if (!block)
++				return bytesToRead - remainingBytes;
++			std::memcpy(bufferU8, block->data + blockOffset, stepSize);
++			ReleaseBlock(block);
++		}
  		rawReadOffset += stepSize;
  		remainingBytes -= stepSize;
-@@ -325,14 +344,18 @@
+ 		bufferU8 += stepSize;
+@@ -325,14 +392,18 @@
  	// determine offset and size of compressed block
  	auto& record = m_offsetRecords[recordIndex];
  	uint64_t offset = record.baseOffset;
@@ -80,7 +219,210 @@
  		return false;
  	offset += m_compressedDataOffset;
  	if (compressedSize == _ZARCHIVE::COMPRESSED_BLOCK_SIZE)
-@@ -350,7 +373,7 @@
+@@ -347,10 +418,210 @@
+ 	return outputSize == _ZARCHIVE::COMPRESSED_BLOCK_SIZE;
+ }
+ 
++// Kyty: the compressed block's bytes, with pread where there is a descriptor (thread-safe)
++bool ZArchiveReader::ReadRaw(uint64_t offset, void* buffer, uint32_t size)
++{
++#if !defined(_WIN32)
++	if (m_fd >= 0)
++	{
++		uint8_t* out = (uint8_t*)buffer;
++		uint32_t done = 0;
++		while (done < size)
++		{
++			const ssize_t n = ::pread(m_fd, out + done, size - done, (off_t)(offset + done));
++			if (n <= 0)
++				return false;
++			done += (uint32_t)n;
++		}
++		return true;
++	}
++#endif
++	std::lock_guard<std::mutex> _lock(m_fileMutex);
++	return _ifstream_readBytes(m_file, offset, buffer, size);
++}
++
++namespace
++{
++	struct ThreadDecompressor
++	{
++		ZSTD_DCtx* ctx = ZSTD_createDCtx();
++		std::vector<uint8_t> input = std::vector<uint8_t>(_ZARCHIVE::COMPRESSED_BLOCK_SIZE);
++		~ThreadDecompressor() { ZSTD_freeDCtx(ctx); }
++	};
++}
++
++// Kyty: LoadBlock without shared state: block `blockIndex`, decompressed, into `output` (64 KiB)
++bool ZArchiveReader::ReadBlock(uint64_t blockIndex, uint8_t* output)
++{
++	if (blockIndex >= m_blockCount)
++		return false;
++	uint32_t recordIndex = (uint32_t)(blockIndex / _ZARCHIVE::ENTRIES_PER_OFFSETRECORD);
++	uint32_t recordSubIndex = (uint32_t)(blockIndex % _ZARCHIVE::ENTRIES_PER_OFFSETRECORD);
++	if (recordIndex >= m_offsetRecords.size())
++		return false;
++	auto& record = m_offsetRecords[recordIndex];
++	uint64_t offset = record.baseOffset;
++	if (offset > m_compressedDataSize)
++		return false;
++	for (uint32_t i = 0; i < recordSubIndex; i++)
++	{
++		const uint64_t size = (uint64_t)record.size[i] + 1;
++		if (size > m_compressedDataSize - offset)
++			return false;
++		offset += size;
++	}
++	uint32_t compressedSize = (uint32_t)record.size[recordSubIndex] + 1;
++	if (compressedSize > m_compressedDataSize - offset)
++		return false;
++	offset += m_compressedDataOffset;
++	if (compressedSize == _ZARCHIVE::COMPRESSED_BLOCK_SIZE)
++		return ReadRaw(offset, output, compressedSize); // stored uncompressed
++	thread_local ThreadDecompressor dec;
++	if (dec.ctx == nullptr || !ReadRaw(offset, dec.input.data(), compressedSize))
++		return false;
++	size_t outputSize = ZSTD_decompressDCtx(dec.ctx, output, _ZARCHIVE::COMPRESSED_BLOCK_SIZE, dec.input.data(), compressedSize);
++	return outputSize == _ZARCHIVE::COMPRESSED_BLOCK_SIZE;
++}
++
++// Kyty: KYTY_ZAR_COALESCE=0 reads a run of whole blocks block by block, as before.
++bool ZArchiveReader::CoalesceWanted()
++{
++	static const bool on = [] {
++		const char* v = std::getenv("KYTY_ZAR_COALESCE");
++		return v == nullptr || v[0] != '0';
++	}();
++	return on;
++}
++
++// Kyty: the compressed span of block `blockIndex`: its offset in the archive file and its size; false out of range.
++bool ZArchiveReader::BlockSpan(uint64_t blockIndex, uint64_t* offsetOut, uint32_t* sizeOut) const
++{
++	if (blockIndex >= m_blockCount)
++		return false;
++	const uint32_t recordIndex = (uint32_t)(blockIndex / _ZARCHIVE::ENTRIES_PER_OFFSETRECORD);
++	const uint32_t recordSubIndex = (uint32_t)(blockIndex % _ZARCHIVE::ENTRIES_PER_OFFSETRECORD);
++	if (recordIndex >= m_offsetRecords.size())
++		return false;
++	const auto& record = m_offsetRecords[recordIndex];
++	uint64_t offset = record.baseOffset;
++	if (offset > m_compressedDataSize)
++		return false;
++	for (uint32_t i = 0; i < recordSubIndex; i++)
++	{
++		const uint64_t size = (uint64_t)record.size[i] + 1;
++		if (size > m_compressedDataSize - offset)
++			return false;
++		offset += size;
++	}
++	const uint32_t size = (uint32_t)record.size[recordSubIndex] + 1;
++	if (size > m_compressedDataSize - offset)
++		return false;
++	*offsetOut = offset + m_compressedDataOffset;
++	*sizeOut = size;
++	return true;
++}
++
++// Kyty: `count` whole blocks from `firstBlock` into `output` (count * 64 KiB) with one pread of their compressed bytes,
++// which the writer stores back to back. False when they are not contiguous or a read or decompression fails; the
++// caller then reads block by block (nothing it can see changed: `output` is rewritten whole).
++bool ZArchiveReader::ReadBlocks(uint64_t firstBlock, uint32_t count, uint8_t* output)
++{
++	struct Span
++	{
++		uint64_t offset;
++		uint32_t size;
++	};
++	thread_local std::vector<Span> spans;
++	thread_local std::vector<uint8_t> input;
++	thread_local ThreadDecompressor dec;
++	if (dec.ctx == nullptr)
++		return false;
++	spans.resize(count);
++	for (uint32_t i = 0; i < count; i++)
++	{
++		if (!BlockSpan(firstBlock + i, &spans[i].offset, &spans[i].size))
++			return false;
++		if (i > 0 && spans[i].offset != spans[i - 1].offset + spans[i - 1].size)
++			return false;
++	}
++	const uint64_t total = spans[count - 1].offset + spans[count - 1].size - spans[0].offset;
++	if (input.size() < total)
++		input.resize(total);
++	if (!ReadRaw(spans[0].offset, input.data(), (uint32_t)total))
++		return false;
++	for (uint32_t i = 0; i < count; i++)
++	{
++		const uint8_t* in = input.data() + (spans[i].offset - spans[0].offset);
++		uint8_t* out = output + (uint64_t)i * _ZARCHIVE::COMPRESSED_BLOCK_SIZE;
++		if (spans[i].size == _ZARCHIVE::COMPRESSED_BLOCK_SIZE)
++			std::memcpy(out, in, _ZARCHIVE::COMPRESSED_BLOCK_SIZE); // stored uncompressed
++		else if (ZSTD_decompressDCtx(dec.ctx, out, _ZARCHIVE::COMPRESSED_BLOCK_SIZE, in, spans[i].size) != _ZARCHIVE::COMPRESSED_BLOCK_SIZE)
++			return false;
++	}
++	return true;
++}
++
++// Kyty: the cached block, loaded by this thread (outside the lock) or by another one it waits for; pinned until
++// ReleaseBlock. Blocks that are pinned or loading are never recycled.
++ZArchiveReader::CacheBlock* ZArchiveReader::AcquireBlock(uint64_t blockIndex)
++{
++	if (blockIndex >= m_blockCount)
++		return nullptr;
++	std::unique_lock<std::mutex> _lock(m_accessMutex);
++	for (;;)
++	{
++		auto it = m_blockLookup.find(blockIndex);
++		if (it != m_blockLookup.end())
++		{
++			CacheBlock* block = it->second;
++			if (block->loading)
++			{
++				m_blockLoaded.wait(_lock);
++				continue;
++			}
++			block->pins++;
++			MarkBlockAsMRU(block);
++			return block;
++		}
++		CacheBlock* victim = m_lruChainFirst;
++		while (victim && (victim->pins != 0 || victim->loading))
++			victim = victim->next;
++		if (!victim)
++		{
++			m_blockLoaded.wait(_lock); // every block is in use: wait for one
++			continue;
++		}
++		UnregisterBlock(victim);
++		RegisterBlock(victim, blockIndex);
++		MarkBlockAsMRU(victim);
++		victim->loading = true;
++		victim->pins = 1;
++		_lock.unlock();
++		const bool ok = ReadBlock(blockIndex, victim->data);
++		_lock.lock();
++		victim->loading = false;
++		if (!ok)
++		{
++			victim->pins = 0;
++			UnregisterBlock(victim);
++		}
++		m_blockLoaded.notify_all();
++		return ok ? victim : nullptr;
++	}
++}
++
++void ZArchiveReader::ReleaseBlock(CacheBlock* block)
++{
++	std::lock_guard<std::mutex> _lock(m_accessMutex);
++	block->pins--;
++	if (block->pins == 0)
++		m_blockLoaded.notify_all();
++}
++
  // returns empty view on failure
  std::string_view ZArchiveReader::GetName(const std::vector<uint8_t>& nameTable, uint32_t nameOffset)
  {
@@ -89,7 +431,7 @@
  		return "";
  	// parse header
  	uint16_t nameLength = nameTable[nameOffset] & 0x7F;
-@@ -359,7 +382,7 @@
+@@ -359,7 +630,7 @@
  		// extended 2-byte length
  		if (nameOffset + 1 >= nameTable.size())
  			return "";
