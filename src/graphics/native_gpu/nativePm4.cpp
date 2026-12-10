@@ -6116,7 +6116,82 @@ if (cp_shadow) {
 		}
 		seg_effects = true;
 	};
+	// KYTY_NATIVE_GPU_TRANSLATE_FAST: the most frequent packet, a SET_SH_REG the CP runs in place (direct runs, no
+	// patched value), in a loop of its own. What the walk does for such a packet without the general steps that do
+	// nothing for it: no COND_EXEC range open, no label write ahead, a gfx ring, none of the diagnostic switches
+	// (KYTY_NATIVE_GPU_WATCH_ADDR, skipped or refused opcodes), a range in the dense registers clear of
+	// COMPUTE_STATIC_THREAD_MGMT_SE* (the only ones PatchSh changes). The copy, mark_sh, the writer, the shaders, then
+	// the end of the walk's step for a packet run in place: statistics, the verbatim and cut runs, the direct run.
+	static const bool watch_off = [] {
+		const char* v = std::getenv("KYTY_NATIVE_GPU_WATCH_ADDR");
+		return v == nullptr || std::strtoull(v, nullptr, 0) == 0;
+	}();
+	const bool sh_loop = fast && watch_off && !m_compute_ring && !cs_guards && m_skip_ops.empty() && m_force_refuse.empty();
 	while (dw < dcb.size()) {
+		if constexpr (fast) {
+			while (sh_loop && direct && !cond.active && labels_ahead.empty() && dw < dcb.size()) {
+				const uint32_t header = dcb[dw];
+				if ((header & 0xc000ff00u) != ((3u << 30u) | (IT_SET_SH_REG << 8u)) || (header & 0x3fffff00u) == 0x3fff1000u) {
+					break;
+				}
+				const uint32_t size = ((header >> 16u) & 0x3fffu) + 2u;
+				if (size < 3 || dw + size > dcb.size()) {
+					break;
+				}
+				const uint32_t* const bptr = dcb.data() + dw + 1;
+				const uint32_t        base = bptr[0];
+				const uint32_t        last = base + size - 3;
+				if (last >= RegFile::kDense || last < base || (last >= 0x216u && base <= 0x21au)) {
+					break;
+				}
+				cur_op = IT_SET_SH_REG;
+				stats.packets++;
+				// The copy, the writers and mark_sh, each over the range at once (none of them reads what the others write).
+				const uint32_t n = size - 2;
+				sh.SetDenseRange(base, bptr + 1, n);
+				if (cp_shadow) {
+					std::fill_n(wsh.begin() + base, n, static_cast<uint8_t>(RegWriter::Set));
+				}
+				for (uint32_t w = base / 64; m_collect_refs && w <= last / 64; w++) {
+					const uint32_t from = std::max(base, w * 64), to = std::min(last, w * 64 + 63);
+					for (uint64_t ud = kShUserDataBits[w] & ((~0ull >> (63 - (to - from))) << (from % 64)); ud != 0; ud &= ud - 1) {
+						const uint32_t off = w * 64 + static_cast<uint32_t>(std::countr_zero(ud));
+						mark_sh(off, bptr[1 + off - base]);
+					}
+				}
+				const bool program = base / 64 != last / 64 ||
+				                     ((kShProgramBits[base / 64] >> (base % 64)) & (~0ull >> (63 - (last - base)))) != 0;
+				for (uint32_t lo: {0x8u, 0x88u, 0xC8u, 0x108u, 0x148u, 0x20Cu}) {
+					if (program && lo + 1 >= base && lo <= last) {
+						note_shader(lo);
+					}
+				}
+				stats.set_sh++;
+				if (cp_shadow) {
+					seg_effects = true; // it writes registers
+				}
+				held_open = false;
+				stats.ops[IT_SET_SH_REG]++;
+				stats.verbatim_dw += size;
+				verbatim_run += size;
+				const size_t body_at = body.size();
+				const bool   passed  = passed_on;
+				passed_on            = false;
+				if (direct_cur.len != 0 && direct_cur.body + direct_cur.body_len == body_at && direct_cur.dw + direct_cur.len == dw) {
+					direct_cur.len += size;
+					direct_cur.in_place = true;
+					direct_cur.passed |= passed;
+				} else {
+					end_direct();
+					direct_cur = {static_cast<uint32_t>(body_at), 0u, dw, size, true, false, passed, static_cast<uint32_t>(segs.size() - 1)};
+				}
+				cut_run += size;
+				dw += size;
+			}
+			if (dw >= dcb.size()) {
+				break;
+			}
+		}
 		if (cond.active && (!cond_clean() || (dw >= cond.end && (dw != cond.end || !cond_close())))) {
 			cond_detail(!cond_clean() ? kCondLeftStream : dw != cond.end ? kCondEndsInPacket : cond.why, dw);
 			return fail(IT_COND_EXEC, cond.dw, RefuseWhy::CondExecForm);
