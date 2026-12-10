@@ -4452,11 +4452,14 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 	// Color targets in a video-out buffer are drawn without DCC (AddDisplayRange). The shadow holds
 	// the value sent, so preambles agree; a slot that moves elsewhere gets the guest's value back.
 	// SetDisplayCopies: this translation's view of the video-out buffers presented from plain copies.
-	std::array<DisplayCopy, 32> display_copy_list;
+	// The list is m_display_copy_buf, reset to defaults before the callback fills it (as a fresh local array was).
+	std::array<DisplayCopy, 32>& display_copy_list = m_display_copy_buf;
+	const bool                   display_listed    = m_display_copy_shader != 0 && m_display_copies_fn != nullptr;
+	if (display_listed) {
+		display_copy_list.fill(DisplayCopy {});
+	}
 	const std::span<DisplayCopy> display_copies(
-	    display_copy_list.data(), m_display_copy_shader != 0 && m_display_copies_fn != nullptr
-	                                  ? m_display_copies_fn(display_copy_list.data(), display_copy_list.size())
-	                                  : 0);
+	    display_copy_list.data(), display_listed ? m_display_copies_fn(display_copy_list.data(), display_copy_list.size()) : 0);
 	auto fix_display_dcc = [&]() {
 		// SetDisplayCopies: how the title draws a copied buffer with DCC. The copy's pass reads the buffer the same way:
 		// the metadata at CB_COLORn_DCC_BASE, block sizes of DCC_CONTROL, pipe alignment of ATTRIB3.
@@ -5077,17 +5080,18 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 		size_t   seg_writes    = 0; // segs.back().writes when it began
 		uint32_t fence_seq     = 0;
 		size_t   guards        = 0; // body_guards when it began (a compute ring's exit guards), the one before it included
-		// Lazily allocated snapshot of registers when the range began (avoids 15.7 KiB zeroing when unused).
-		std::optional<CondExecSnap> snap;
-		bool                        pushed    = false;
-		uint64_t                    push_cond = 0;     // push_cond when it began
-		bool                        lockstep  = false; // run exactly where the range that left that push open ran
-		int                         note      = 0;     // CondPushNote at its end: 1 it leaves a push open, 2 it closes one
-		uint32_t                    why       = 0;     // a CondRefuse cond_close gave
-		uint64_t                    addr      = 0;     // its flag (KYTY_NATIVE_GPU_COND_LOG)
-		uint32_t                    count     = 0;     // EXEC_COUNT as written
-		int                         settled   = 0;     // registers only the GPU knows after it
-	} cond;
+		// The registers when it began (register writes inside the range), with their writers (m_cond_snap: written when
+		// a range begins, read only while it is active), and the push state.
+		CondSnapshot&                       regs;
+		bool                                pushed = false;
+		uint64_t                            push_cond = 0;     // push_cond when it began
+		bool                                lockstep  = false; // run exactly where the range that left that push open ran
+		int                                 note      = 0;     // CondPushNote at its end: 1 it leaves a push open, 2 it closes one
+		uint32_t                            why    = 0; // a CondRefuse cond_close gave
+		uint64_t                            addr   = 0; // its flag (KYTY_NATIVE_GPU_COND_LOG)
+		uint32_t                            count  = 0; // EXEC_COUNT as written
+		int                                 settled = 0; // registers only the GPU knows after it
+	} cond {.regs = m_cond_snap};
 	// False when something left the GPU's stream inside the range (see above). A wake that comes anyway is harmless, also
 	// as a tracker store inside the range (the points a GPU wait there flushes first): the tracker passes a point once
 	// its sequence or a later one is written (Reached), so a store the CP skips with the range is done at the next one.
@@ -5198,9 +5202,9 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
                 }
             }
 		};
-		settle(cx, cond.snap->cx, wcx, cond.snap->wcx);
-		settle(sh, cond.snap->sh, wsh, cond.snap->wsh);
-		settle(uc, cond.snap->uc, wuc, cond.snap->wuc);
+		settle(cx, cond.regs.cx, wcx, cond.regs.wcx);
+		settle(sh, cond.regs.sh, wsh, cond.regs.wsh);
+		settle(uc, cond.regs.uc, wuc, cond.regs.wuc);
 		if (!ok) {
 			cond.why = kCondRegister;
 		}
@@ -7757,16 +7761,13 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 					cond.writes     = local_writes.size();
 					cond.seg_writes = segs.back().writes.size();
 					cond.fence_seq  = m_fence_seq;
-					if (!cond.snap) {
-						cond.snap.emplace();
-					}
-					cond.snap->cx = cx;
-					cond.snap->sh = sh;
-					cond.snap->uc = uc;
+					cond.regs.cx = cx;
+					cond.regs.sh = sh;
+					cond.regs.uc = uc;
 					if (cp_shadow) {
-						cond.snap->wcx = wcx;
-						cond.snap->wsh = wsh;
-						cond.snap->wuc = wuc;
+						cond.regs.wcx = wcx;
+						cond.regs.wsh = wsh;
+						cond.regs.wuc = wuc;
 					}
 					cond.pushed     = cx_pushed;
 					cond.push_cond  = push_cond;

@@ -1604,6 +1604,15 @@ private:
 	// Context registers S has a value for: the seed's, and every one written since (committed with the copy).
 	std::bitset<RegFile::kDense>         m_cp_valid_cx;
 	std::bitset<RegFile::kDense>         m_saved_valid_cx; // m_cp_valid_cx at the GPU push
+	// Scratch Translate writes before it reads it within the same call, kept here so a call does not construct it
+	// (tens of KiB zeroed per call before): the registers and writers where a title's COND_EXEC range began, and the
+	// display copies SetDisplayCopies' callback fills.
+	struct CondSnapshot {
+		RegFile                              cx, sh, uc;
+		std::array<uint8_t, RegFile::kDense> wcx {}, wsh {}, wuc {};
+	};
+	CondSnapshot                         m_cond_snap;
+	std::array<DisplayCopy, 32>          m_display_copy_buf;
 };
 
 } // namespace Libs::Graphics::NativeGpu
