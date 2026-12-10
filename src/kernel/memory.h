@@ -6,6 +6,7 @@
 #include "common/virtualMemory.h"
 
 #if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
+#include <string>
 #include <vector>
 #endif
 
@@ -245,6 +246,10 @@ void     TestSetAutomaticResidencyHook(uint64_t block_size, bool (*is_resident)(
 void     TestCollectDemotableAutomaticBlocks(uint64_t now_ms, uint64_t cooldown_ms,
                                              size_t keep_spare, size_t max_demote,
                                              std::vector<uint64_t>* out_blocks);
+bool     TestAutomaticFastReserveMatchesLegacy(uint64_t seed, int steps, uint64_t block, std::string* error,
+                                               uint64_t* fast_hits, uint64_t* reserves);
+void     TestAutomaticFastReserveBench(uint64_t block, uint64_t blocks, uint64_t size, int iterations,
+                                       double* legacy_ns, double* fast_ns, size_t* free_ranges);
 #endif
 
 } // namespace Libs::LibKernel::Memory

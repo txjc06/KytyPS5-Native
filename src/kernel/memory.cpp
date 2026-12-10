@@ -727,7 +727,20 @@ public:
 	}
 	[[nodiscard]] const std::map<uint64_t, Mapping>& GetMappings() const { return m_mappings; }
 
+#if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
+	// Forces KYTY_AMM_FAST_RESERVE for this instance (-1: the live switch decides).
+	int m_test_fast_reserve = -1;
+	[[nodiscard]] const std::map<uint64_t, uint64_t>& TestAutomaticFree() const { return m_automatic_free; }
+	[[nodiscard]] const std::vector<uint64_t>&        TestEmptyBlockMarks() const { return m_empty_block_since_ms; }
+	bool                                              TestAutomaticIndexConsistent();
+#endif
+
 private:
+	bool                                  ReserveAutomaticLegacy(uint64_t size, PhysicalRanges* ranges);
+	bool                                  FindResidentAutomaticFit(uint64_t size, uint64_t block, uint64_t* at);
+	void                                  SyncAutomaticIndex(uint64_t block);
+	uint64_t                              AutomaticBlockPieceMax(uint64_t b) const;
+	void                                  NoteAutomaticFreeChanged(uint64_t start, uint64_t size);
 	void                                  ClearEmptyBlockMarks(uint64_t start, uint64_t size);
 	void                                  ReclaimAutomatic(uint64_t start, uint64_t size);
 	std::map<uint64_t, Mapping>::iterator SplitMapping(uint64_t vaddr);
@@ -740,6 +753,15 @@ private:
 	// Per-block timestamp (monotonic ms) when a whole GEM block first became 100% free in m_automatic_free.
 	std::vector<uint64_t>              m_empty_block_since_ms;
 	uint64_t                           m_empty_block_size = 0;
+	// KYTY_AMM_FAST_RESERVE: per pool block (m_auto_index_block bytes, 0 = no index), the longest piece of one
+	// m_automatic_free entry inside that block. Pass 1 of the resident packing then looks only at blocks whose
+	// longest piece fits instead of walking every free range below them. Only the free list's shape is indexed;
+	// residency changes outside this class (GEM promote/demote), so it is asked for at the time of each pick.
+	// Changes mark blocks dirty; the next pick recomputes them.
+	uint64_t              m_auto_index_block = 0;
+	std::vector<uint64_t> m_auto_piece_max;
+	std::vector<uint8_t>  m_auto_dirty;
+	std::vector<uint32_t> m_auto_dirty_list;
 	// Track backing ownership while a transaction changes views before publishing VirtualRanges.
 	// Names, protections and memory types live only in VirtualRanges. Physical offsets may alias.
 	std::map<uint64_t, Mapping> m_mappings;
@@ -1345,6 +1367,7 @@ bool PhysicalMemory::Alloc(uint64_t search_start, uint64_t search_end, size_t le
 		EXIT_IF(!m_physical.emplace(b.start_addr, b).second);
 		if (kind == AllocationKind::Automatic) {
 			AddFreeRange(m_automatic_free, free_pos, len);
+			NoteAutomaticFreeChanged(free_pos, len);
 		}
 
 		*phys_addr_out = free_pos;
@@ -1486,11 +1509,14 @@ void PhysicalMemory::ClearEmptyBlockMarks(uint64_t start, uint64_t size) {
 
 // The pool's pages for one AMM map, in as few contiguous pieces as the free list allows: each piece is a host mapping
 // and a GPU page-table update of its own (the PS5 maps any pages with one page-table write, so its pieces cost nothing).
-// With GEM backing, strongly prefers already-resident blocks at the lowest block indices (single resident block ->
-// contiguous resident blocks -> bounded scatter across largest resident holes -> lowest unpromoted block) so upper
-// AMM blocks drain completely empty for GTT reclamation instead of marching high-water monotonically upward.
-// KYTY_AMM_FIRST_FIT=1: always lowest free addresses first. KYTY_AMM_RESIDENT_PACK=0: legacy best-fit.
-bool PhysicalMemory::ReserveAutomatic(uint64_t size, PhysicalRanges* ranges) {
+// With GEM backing (#61, KYTY_AMM_RESIDENT_PACK, default on): already-resident blocks first, at the lowest block indices
+// (inside one resident block -> across resident blocks -> scattered over the largest resident holes, at most
+// KYTY_AMM_MAX_RESIDENT_PIECES pieces -> the lowest range inside one block -> mixed), so the upper AMM blocks drain
+// empty and MaybeDemoteUnusedAutomaticBlocks can give their GTT back instead of the pool climbing for good.
+// KYTY_AMM_RESIDENT_PACK=0: the smallest free range that holds it all, placed so it stays inside one GEM block (16 MiB)
+// where that range allows; otherwise the lowest free addresses first. KYTY_AMM_FIRST_FIT=1 (or the older
+// KYTY_AMM_POOL_FIRST_FIT=1): always the lowest free addresses first.
+bool PhysicalMemory::ReserveAutomaticLegacy(uint64_t size, PhysicalRanges* ranges) {
 	static const bool first_fit = [] {
 		const char* v = std::getenv("KYTY_AMM_FIRST_FIT");
 		return v != nullptr && v[0] == '1';
@@ -1728,6 +1754,199 @@ bool PhysicalMemory::ReserveAutomatic(uint64_t size, PhysicalRanges* ranges) {
 	return false;
 }
 
+// KYTY_AMM_FAST_RESERVE mismatches seen by mode 2 (the legacy result is used either way).
+static std::atomic<uint64_t> g_amm_fast_reserve_mismatches {0};
+#if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
+static uint64_t g_test_amm_fast_reserve_hits = 0;
+#endif
+
+// The longest piece of one m_automatic_free entry inside block `b` (of m_auto_index_block bytes). Pieces are cut
+// per entry, as ReserveAutomaticLegacy cuts them: two touching entries stay two pieces.
+uint64_t PhysicalMemory::AutomaticBlockPieceMax(uint64_t b) const {
+	const uint64_t lo = b * m_auto_index_block;
+	const uint64_t hi = lo + m_auto_index_block;
+	auto           it = m_automatic_free.upper_bound(lo);
+	if (it != m_automatic_free.begin()) {
+		const auto prev = std::prev(it);
+		if (prev->first + prev->second > lo) {
+			it = prev;
+		}
+	}
+	uint64_t longest = 0;
+	for (; it != m_automatic_free.end() && it->first < hi; ++it) {
+		const uint64_t s = std::max(it->first, lo);
+		const uint64_t e = std::min(it->first + it->second, hi);
+		if (e > s) {
+			longest = std::max(longest, e - s);
+		}
+	}
+	return longest;
+}
+
+// A change of m_automatic_free in [start, start + size) only changes the pieces of the blocks it touches (an add
+// merges with neighbours, but their parts in other blocks keep their extent). The block holding the end is marked
+// too: an empty add or remove still joins or splits entries there.
+void PhysicalMemory::NoteAutomaticFreeChanged(uint64_t start, uint64_t size) {
+	if (m_auto_index_block == 0) {
+		return;
+	}
+	const uint64_t count = m_auto_piece_max.size();
+	const uint64_t first = start / m_auto_index_block;
+	const uint64_t last  = std::min((start + size) / m_auto_index_block, count == 0 ? 0 : count - 1);
+	for (uint64_t b = first; b <= last && b < count; ++b) {
+		if (m_auto_dirty[b] == 0) {
+			m_auto_dirty[b] = 1;
+			m_auto_dirty_list.push_back(static_cast<uint32_t>(b));
+		}
+	}
+}
+
+// Brings the index up to date for `block`-sized blocks: rebuilt from scratch when there is none yet, the block size
+// changed or the free list reaches past the blocks it covers; otherwise only the dirty blocks are recomputed.
+void PhysicalMemory::SyncAutomaticIndex(uint64_t block) {
+	uint64_t limit = Size();
+	if (!m_automatic_free.empty()) {
+		const auto& last = *m_automatic_free.rbegin();
+		limit            = std::max(limit, last.first + last.second);
+	}
+	const uint64_t count = (limit + block - 1) / block;
+	if (block != m_auto_index_block || count != m_auto_piece_max.size()) {
+		m_auto_index_block = block;
+		m_auto_piece_max.assign(count, 0);
+		m_auto_dirty.assign(count, 0);
+		m_auto_dirty_list.clear();
+		for (const auto& [start, available]: m_automatic_free) {
+			const uint64_t end = start + available;
+			for (uint64_t cur = start; cur < end;) {
+				const uint64_t b       = cur / block;
+				const uint64_t blk_end = std::min(end, (b + 1) * block);
+				m_auto_piece_max[b]    = std::max(m_auto_piece_max[b], blk_end - cur);
+				cur                    = blk_end;
+			}
+		}
+		return;
+	}
+	for (const uint32_t b: m_auto_dirty_list) {
+		m_auto_piece_max[b] = AutomaticBlockPieceMax(b);
+		m_auto_dirty[b]     = 0;
+	}
+	m_auto_dirty_list.clear();
+}
+
+// Pass 1 of ReserveAutomaticLegacy without its walk over every free range below the pick. That pass places the
+// map at the lowest address where one free entry's piece inside one resident block holds it all (it looks at the
+// first two blocks of each resident run, and no later block of a run can fit when the second does not), so this
+// takes the lowest resident block whose longest piece fits and the lowest fitting piece in it. False when no
+// resident block fits: the caller then runs the legacy code, which reaches passes 2-5 the same way as before.
+bool PhysicalMemory::FindResidentAutomaticFit(uint64_t size, uint64_t block, uint64_t* at) {
+	SyncAutomaticIndex(block);
+	const uint64_t count = m_auto_piece_max.size();
+	for (uint64_t b = 0; b < count; ++b) {
+		if (m_auto_piece_max[b] < size || !IsAutomaticBlockResident(b)) {
+			continue;
+		}
+		const uint64_t lo = b * block;
+		const uint64_t hi = lo + block;
+		auto           it = m_automatic_free.upper_bound(lo);
+		if (it != m_automatic_free.begin()) {
+			const auto prev = std::prev(it);
+			if (prev->first + prev->second > lo) {
+				it = prev;
+			}
+		}
+		for (; it != m_automatic_free.end() && it->first < hi; ++it) {
+			const uint64_t s = std::max(it->first, lo);
+			const uint64_t e = std::min(it->first + it->second, hi);
+			if (e > s && e - s >= size) {
+				*at = s;
+				return true;
+			}
+		}
+		return false; // a stale index; the legacy code decides
+	}
+	return false;
+}
+
+// Live (common/liveFlags.h): KYTY_AMM_FAST_RESERVE=1 picks pass-1 placements (the common case: the map fits inside
+// a resident block) from a per-block index instead of walking the whole free list, with the same result as the
+// legacy code; everything else still runs the legacy code. =2 runs both and compares, logging the first mismatch
+// to stderr and keeping the legacy result. =0 (default): the legacy code only, and the index is dropped.
+bool PhysicalMemory::ReserveAutomatic(uint64_t size, PhysicalRanges* ranges) {
+	static const Common::Live::Int fast_flag("KYTY_AMM_FAST_RESERVE", 0);
+	int                            mode = fast_flag.Get();
+#if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
+	if (m_test_fast_reserve >= 0) {
+		mode = m_test_fast_reserve;
+	}
+#endif
+	if (mode == 0) {
+		if (m_auto_index_block != 0) {
+			m_auto_index_block = 0;
+			m_auto_piece_max.clear();
+			m_auto_dirty.clear();
+			m_auto_dirty_list.clear();
+		}
+		return ReserveAutomaticLegacy(size, ranges);
+	}
+	// The same switches ReserveAutomaticLegacy reads: the index only stands in for its resident packing.
+	static const bool first_fit = [] {
+		const char* v = std::getenv("KYTY_AMM_FIRST_FIT");
+		if (v == nullptr) {
+			v = std::getenv("KYTY_AMM_POOL_FIRST_FIT");
+		}
+		return v != nullptr && v[0] == '1';
+	}();
+	static const Common::Live::Int resident_pack_flag("KYTY_AMM_RESIDENT_PACK", 1);
+	const uint64_t                 block = AutomaticBlockSize();
+	uint64_t                       at    = 0;
+	const bool fast = !first_fit && resident_pack_flag.Get() != 0 && AutomaticHasResidencyTracking() && block != 0 &&
+	                  size != 0 && size <= block && ranges->empty() && FindResidentAutomaticFit(size, block, &at);
+	if (fast && mode == 1) {
+#if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
+		++g_test_amm_fast_reserve_hits;
+#endif
+		ranges->emplace_back(at, size);
+		RemoveFreeRange(m_automatic_free, at, size);
+		ClearEmptyBlockMarks(at, size);
+		NoteAutomaticFreeChanged(at, size);
+		return true;
+	}
+	const bool ok = ReserveAutomaticLegacy(size, ranges);
+	if (ok) {
+		for (const auto& [offset, length]: *ranges) {
+			NoteAutomaticFreeChanged(offset, length);
+		}
+	}
+	if (mode == 2 && fast && (!ok || ranges->size() != 1 || (*ranges)[0].first != at || (*ranges)[0].second != size)) {
+		// Residency can change between the two picks (GEM promotes and demotes without this lock), so a rare
+		// mismatch under load is not by itself a bug; a steady one is.
+		if (g_amm_fast_reserve_mismatches.fetch_add(1, std::memory_order_relaxed) == 0) {
+			std::fprintf(stderr,
+			             "KYTY_AMM_FAST_RESERVE=2: mismatch for size 0x%" PRIx64 ": fast 0x%" PRIx64
+			             ", legacy %s %zu piece(s), first 0x%" PRIx64 "+0x%" PRIx64 " (the legacy result is used)\n",
+			             size, at, ok ? "ok" : "failed", ranges->size(), ranges->empty() ? 0 : (*ranges)[0].first,
+			             ranges->empty() ? 0 : (*ranges)[0].second);
+		}
+	}
+	return ok;
+}
+
+#if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
+// The incrementally kept index against one built from scratch.
+bool PhysicalMemory::TestAutomaticIndexConsistent() {
+	if (m_auto_index_block == 0) {
+		return true;
+	}
+	SyncAutomaticIndex(m_auto_index_block);
+	for (uint64_t b = 0; b < m_auto_piece_max.size(); ++b) {
+		if (m_auto_piece_max[b] != AutomaticBlockPieceMax(b)) {
+			return false;
+		}
+	}
+	return true;
+}
+#endif
+
 void PhysicalMemory::CollectDemotableAutomaticBlocks(uint64_t block_size,
                                                      bool (*is_resident)(uint64_t),
                                                      uint64_t now_ms, uint64_t cooldown_ms,
@@ -1783,6 +2002,7 @@ void PhysicalMemory::CollectDemotableAutomaticBlocks(uint64_t block_size,
 void PhysicalMemory::RestoreAutomatic(const PhysicalRanges& ranges) {
 	for (const auto& [start, size]: ranges) {
 		AddFreeRange(m_automatic_free, start, size);
+		NoteAutomaticFreeChanged(start, size);
 	}
 }
 
@@ -1801,6 +2021,7 @@ void PhysicalMemory::ReclaimAutomatic(uint64_t start, uint64_t size) {
 		const auto first = std::max(start, block.start_addr);
 		const auto last  = std::min(end, block.start_addr + block.size);
 		AddFreeRange(m_automatic_free, first, last - first);
+		NoteAutomaticFreeChanged(first, last - first);
 		automatic = true;
 	}
 	if (automatic) {
@@ -1813,6 +2034,7 @@ void PhysicalMemory::ReclaimAutomatic(uint64_t start, uint64_t size) {
 			const auto last  = std::min(end, next != m_mapped_refs.end() ? next->first : end);
 			if (segment->second != 0 && first < last) {
 				RemoveFreeRange(m_automatic_free, first, last - first);
+				NoteAutomaticFreeChanged(first, last - first);
 			}
 		}
 	}
@@ -1863,6 +2085,7 @@ bool PhysicalMemory::Release(uint64_t start, size_t len) {
 	if (block.kind == AllocationKind::Automatic) {
 		RemoveFreeRange(m_automatic_free, start, len);
 		ClearEmptyBlockMarks(start, len);
+		NoteAutomaticFreeChanged(start, len);
 	}
 	if (block.start_addr < start) {
 		it->second.size = start - block.start_addr;
@@ -1894,6 +2117,7 @@ bool PhysicalMemory::Map(uint64_t vaddr, uint64_t phys_addr, size_t len) {
 	AddMappedRefs(phys_addr, len, 1);
 	RemoveFreeRange(m_automatic_free, phys_addr, len);
 	ClearEmptyBlockMarks(phys_addr, len);
+	NoteAutomaticFreeChanged(phys_addr, len);
 	return true;
 }
 
@@ -3518,6 +3742,265 @@ void TestCollectDemotableAutomaticBlocks(uint64_t now_ms, uint64_t cooldown_ms, 
 	g_physical_memory->CollectDemotableAutomaticBlocks(AutomaticBlockSize(), IsAutomaticBlockResident,
 	                                                   now_ms, cooldown_ms, keep_spare, max_demote,
 	                                                   out_blocks);
+}
+
+// KYTY_AMM_FAST_RESERVE: three private pools driven through the same random sequence of reserves, restores (whole
+// and partial), direct maps and unmaps over the pool, releases and re-allocations, residency flips and demotion
+// scans. One runs the legacy code (mode 0), one the index (mode 1) and one both (mode 2); every step must leave
+// all three with the same picks and the same free list, and the index must match one built from scratch.
+static std::vector<uint8_t> g_test_fast_reserve_resident;
+static bool TestFastReserveResident(uint64_t b) {
+	return b < g_test_fast_reserve_resident.size() && g_test_fast_reserve_resident[b] != 0;
+}
+
+struct TestRng {
+	uint64_t state;
+	uint64_t Next() {
+		uint64_t z = (state += 0x9E3779B97F4A7C15ull);
+		z          = (z ^ (z >> 30u)) * 0xBF58476D1CE4E5B9ull;
+		z          = (z ^ (z >> 27u)) * 0x94D049BB133111EBull;
+		return z ^ (z >> 31u);
+	}
+	uint64_t Below(uint64_t n) { return n == 0 ? 0 : Next() % n; }
+};
+
+bool TestAutomaticFastReserveMatchesLegacy(uint64_t seed, int steps, uint64_t block, std::string* error,
+                                           uint64_t* fast_hits, uint64_t* reserves) {
+	std::lock_guard lock(g_memory_operation_mutex);
+	std::lock_guard state(g_memory_state_mutex);
+	constexpr uint64_t page          = 0x4000;
+	const auto         saved_block   = g_test_automatic_block_size;
+	const auto         saved_hook    = g_test_automatic_block_resident;
+	g_test_automatic_block_size      = block;
+	g_test_automatic_block_resident  = TestFastReserveResident;
+	const uint64_t mismatches_before = g_amm_fast_reserve_mismatches.load();
+	TestRng        rng {seed};
+	g_test_amm_fast_reserve_hits     = 0;
+	char           buf[256];
+	bool           ok = true;
+	auto           fail = [&](const char* what, int step) {
+		std::snprintf(buf, sizeof(buf), "seed %" PRIu64 " step %d: %s", seed, step, what);
+		*error = buf;
+		ok     = false;
+	};
+
+	std::unique_ptr<PhysicalMemory> pm[3];
+	for (int i = 0; i < 3; ++i) {
+		pm[i]                      = std::make_unique<PhysicalMemory>();
+		pm[i]->m_test_fast_reserve = i;
+	}
+	// Every operation runs on all three; the results must agree.
+	auto alloc = [&](uint64_t len, uint64_t align, PhysicalMemory::AllocationKind kind, uint64_t* out) {
+		uint64_t at[3] = {};
+		bool     r[3];
+		for (int i = 0; i < 3; ++i) {
+			r[i] = pm[i]->Alloc(0, PhysicalMemory::Size(), len, align, &at[i], 0, kind);
+		}
+		*out = at[0];
+		return r[0] == r[1] && r[0] == r[2] && at[0] == at[1] && at[0] == at[2] ? (r[0] ? 1 : 0) : -1;
+	};
+	uint64_t pool_lo = UINT64_MAX;
+	uint64_t pool_hi = 0;
+	uint64_t at      = 0;
+	// An unaligned pool, a direct block between, then an aligned pool.
+	if (alloc(page * 5, page, PhysicalMemory::AllocationKind::Direct, &at) != 1 ||
+	    alloc(block * 20 + page * 7, page, PhysicalMemory::AllocationKind::Automatic, &at) != 1) {
+		fail("pool setup", -1);
+	}
+	pool_lo = at;
+	if (ok && (alloc(block, block, PhysicalMemory::AllocationKind::Direct, &at) != 1 ||
+	           alloc(block * 24, block, PhysicalMemory::AllocationKind::Automatic, &at) != 1)) {
+		fail("pool setup", -1);
+	}
+	pool_hi = at + block * 24;
+	g_test_fast_reserve_resident.assign(pool_hi / block + 2, 0);
+	for (uint64_t b = pool_lo / block; b < g_test_fast_reserve_resident.size(); ++b) {
+		g_test_fast_reserve_resident[b] = rng.Below(3) != 0 ? 1 : 0;
+	}
+
+	std::vector<std::pair<uint64_t, uint64_t>> held;     // reserved pieces
+	std::vector<std::pair<uint64_t, uint64_t>> mappings; // vaddr, len
+	uint64_t                                   next_vaddr = 0x1000000000ull;
+	for (int step = 0; ok && step < steps; ++step) {
+		uint64_t op         = rng.Below(100);
+		uint64_t held_bytes = 0;
+		for (const auto& piece: held) {
+			held_bytes += piece.second;
+		}
+		if (op < 45 && held_bytes > (pool_hi - pool_lo) / 4 * 3) {
+			op = 45; // keep the pools from filling up for good: give a piece back instead
+		}
+		if (op < 45) {
+			uint64_t       pages = 0;
+			const uint64_t kind  = rng.Below(100);
+			if (kind < 55) {
+				pages = 1 + rng.Below(16);
+			} else if (kind < 80) {
+				pages = 16 + rng.Below(block / page - 15);
+			} else if (kind < 95) {
+				pages = block / page + rng.Below(3 * block / page);
+			} else {
+				pages = rng.Below(2) == 0 ? 0 : block / page;
+			}
+			PhysicalMemory::PhysicalRanges r[3];
+			bool                           res[3];
+			for (int i = 0; i < 3; ++i) {
+				res[i] = pm[i]->ReserveAutomatic(pages * page, &r[i]);
+			}
+			++*reserves;
+			if (res[0] != res[1] || res[0] != res[2] || r[0] != r[1] || r[0] != r[2]) {
+				fail("reserve picks differ", step);
+				break;
+			}
+			if (res[0]) {
+				held.insert(held.end(), r[0].begin(), r[0].end());
+			}
+		} else if (op < 70 && !held.empty()) {
+			const size_t idx   = rng.Below(held.size());
+			auto         piece = held[idx];
+			held.erase(held.begin() + static_cast<std::ptrdiff_t>(idx));
+			if (rng.Below(3) == 0 && piece.second > page) {
+				// Give back a part of it: the rest stays held, so the free list fragments.
+				const uint64_t n     = piece.second / page;
+				const uint64_t first = rng.Below(n);
+				const uint64_t count = 1 + rng.Below(n - first);
+				if (first > 0) {
+					held.emplace_back(piece.first, first * page);
+				}
+				if (first + count < n) {
+					held.emplace_back(piece.first + (first + count) * page, (n - first - count) * page);
+				}
+				piece = {piece.first + first * page, count * page};
+			}
+			for (int i = 0; i < 3; ++i) {
+				pm[i]->RestoreAutomatic({piece});
+			}
+		} else if (op < 82) {
+			const uint64_t b = pool_lo / block + rng.Below(pool_hi / block - pool_lo / block + 1);
+			g_test_fast_reserve_resident[b] ^= 1;
+		} else if (op < 90) {
+			if (!mappings.empty() && rng.Below(2) == 0) {
+				const size_t idx = rng.Below(mappings.size());
+				bool         r[3];
+				for (int i = 0; i < 3; ++i) {
+					r[i] = pm[i]->Unmap(mappings[idx].first, mappings[idx].second);
+				}
+				if (r[0] != r[1] || r[0] != r[2]) {
+					fail("unmap results differ", step);
+				}
+				mappings.erase(mappings.begin() + static_cast<std::ptrdiff_t>(idx));
+			} else {
+				const uint64_t phys = pool_lo + rng.Below((pool_hi - pool_lo) / page) * page;
+				const uint64_t len  = std::min(pool_hi - phys, (1 + rng.Below(block / page)) * page);
+				bool           r[3];
+				for (int i = 0; i < 3; ++i) {
+					r[i] = pm[i]->Map(next_vaddr, phys, len);
+				}
+				if (r[0] != r[1] || r[0] != r[2]) {
+					fail("map results differ", step);
+				}
+				if (r[0]) {
+					mappings.emplace_back(next_vaddr, len);
+				}
+				next_vaddr += block * 4;
+			}
+		} else if (op < 95) {
+			// Release a stretch of the pool to direct memory and take it back as pool memory later.
+			const uint64_t phys = pool_lo + rng.Below((pool_hi - pool_lo) / page) * page;
+			const uint64_t len  = std::min(pool_hi - phys, (1 + rng.Below(8)) * page);
+			bool           r[3];
+			for (int i = 0; i < 3; ++i) {
+				r[i] = pm[i]->Release(phys, len);
+			}
+			if (r[0] != r[1] || r[0] != r[2]) {
+				fail("release results differ", step);
+			}
+			if (r[0] && alloc(len, page, PhysicalMemory::AllocationKind::Automatic, &at) < 0) {
+				fail("re-allocation differs", step);
+			}
+		} else {
+			std::vector<uint64_t> out[3];
+			for (int i = 0; i < 3; ++i) {
+				pm[i]->CollectDemotableAutomaticBlocks(block, TestFastReserveResident,
+				                                       1000 + static_cast<uint64_t>(step), 0, 1, 4, &out[i]);
+			}
+			if (out[0] != out[1] || out[0] != out[2]) {
+				fail("demotion picks differ", step);
+			}
+			for (const uint64_t b: out[0]) {
+				g_test_fast_reserve_resident[b] = 0;
+			}
+		}
+		if (ok && (pm[0]->TestAutomaticFree() != pm[1]->TestAutomaticFree() ||
+		           pm[0]->TestAutomaticFree() != pm[2]->TestAutomaticFree() ||
+		           pm[0]->TestEmptyBlockMarks() != pm[1]->TestEmptyBlockMarks() ||
+		           pm[0]->TestEmptyBlockMarks() != pm[2]->TestEmptyBlockMarks())) {
+			fail("free lists differ", step);
+		}
+		if (ok && step % 16 == 0 &&
+		    (!pm[1]->TestAutomaticIndexConsistent() || !pm[2]->TestAutomaticIndexConsistent())) {
+			fail("index differs from a rebuild", step);
+		}
+	}
+	if (ok && g_amm_fast_reserve_mismatches.load() != mismatches_before) {
+		fail("mode 2 reported a mismatch", steps);
+	}
+	*fast_hits += g_test_amm_fast_reserve_hits;
+	g_test_amm_fast_reserve_hits    = 0;
+	g_test_automatic_block_size     = saved_block;
+	g_test_automatic_block_resident = saved_hook;
+	return ok;
+}
+
+// A fragmented pool like the dense-city profile: `blocks` resident blocks of `block` bytes cut into 64 KiB holes
+// between held pages, then the spare empty resident blocks on top. Times a reserve + restore of `size` bytes with
+// the legacy code and with the index; the state is the same before and after each pair.
+void TestAutomaticFastReserveBench(uint64_t block, uint64_t blocks, uint64_t size, int iterations,
+                                   double* legacy_ns, double* fast_ns, size_t* free_ranges) {
+	std::lock_guard lock(g_memory_operation_mutex);
+	std::lock_guard state(g_memory_state_mutex);
+	const auto      saved_block   = g_test_automatic_block_size;
+	const auto      saved_hook    = g_test_automatic_block_resident;
+	g_test_automatic_block_size     = block;
+	g_test_automatic_block_resident = TestFastReserveResident;
+	constexpr uint64_t hole        = 0x10000;
+	constexpr uint64_t spare       = 4;
+	PhysicalMemory     pm;
+	uint64_t           base = 0;
+	EXIT_IF(!pm.Alloc(0, PhysicalMemory::Size(), block * (blocks + spare), block, &base, 0,
+	                  PhysicalMemory::AllocationKind::Automatic));
+	g_test_fast_reserve_resident.assign(base / block + blocks + spare + 1, 0);
+	for (uint64_t b = base / block; b < base / block + blocks + spare; ++b) {
+		g_test_fast_reserve_resident[b] = 1;
+	}
+	// Hold every other 64 KiB of the fragmented blocks.
+	PhysicalMemory::PhysicalRanges held;
+	for (uint64_t off = base; off < base + blocks * block; off += hole * 2) {
+		held.emplace_back(off + hole, hole);
+	}
+	pm.m_test_fast_reserve = 0;
+	for (const auto& r: held) {
+		pm.Map(0x1000000000ull + r.first, r.first, r.second); // takes it out of the pool for good
+	}
+	*free_ranges = pm.TestAutomaticFree().size();
+	for (int mode = 0; mode < 2; ++mode) {
+		pm.m_test_fast_reserve = mode;
+		PhysicalMemory::PhysicalRanges r;
+		EXIT_IF(!pm.ReserveAutomatic(size, &r)); // builds the index outside the timing
+		pm.RestoreAutomatic(r);
+		const auto t0 = std::chrono::steady_clock::now();
+		for (int i = 0; i < iterations; ++i) {
+			r.clear();
+			EXIT_IF(!pm.ReserveAutomatic(size, &r));
+			pm.RestoreAutomatic(r);
+		}
+		const auto   t1 = std::chrono::steady_clock::now();
+		const double ns = static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count()) /
+		                  iterations;
+		*(mode == 0 ? legacy_ns : fast_ns) = ns;
+	}
+	g_test_automatic_block_size     = saved_block;
+	g_test_automatic_block_resident = saved_hook;
 }
 #endif
 

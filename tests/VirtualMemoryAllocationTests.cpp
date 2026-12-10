@@ -3983,6 +3983,31 @@ void TestAutomaticMemoryResidentPackingAndDemotion() {
 	std::printf("[host]    %-48s ok\n", test);
 }
 
+// KYTY_AMM_FAST_RESERVE: the per-block index must pick exactly what the legacy walk picks, across random
+// reserves, restores, maps, unmaps, releases, residency flips and demotion scans (block sizes 1 MiB and 2 MiB).
+void TestAutomaticFastReserveIndex() {
+	using namespace Libs::LibKernel::Memory;
+	const char* test      = "AutomaticFastReserveMatchesLegacy";
+	uint64_t    fast_hits = 0;
+	uint64_t    reserves  = 0;
+	for (uint64_t seed = 1; seed <= 24; ++seed) {
+		std::string error;
+		const uint64_t block = (seed % 2 == 0 ? 0x200000ull : 0x100000ull);
+		Check(test, TestAutomaticFastReserveMatchesLegacy(seed, 4000, block, &error, &fast_hits, &reserves), error);
+	}
+	char coverage[128];
+	std::snprintf(coverage, sizeof(coverage), "the index took only %" PRIu64 " of %" PRIu64 " reserves", fast_hits,
+	              reserves);
+	Check(test, fast_hits > reserves / 4, coverage);
+	double legacy_ns = 0;
+	double fast_ns   = 0;
+	size_t ranges    = 0;
+	TestAutomaticFastReserveBench(0x1000000, 128, 0x20000, 2000, &legacy_ns, &fast_ns, &ranges);
+	std::printf("[host]    %-48s ok (%" PRIu64 " of %" PRIu64 " reserves by the index; %zu free ranges, "
+	            "128 KiB reserve+restore: legacy %.0f ns, index %.0f ns)\n",
+	            test, fast_hits, reserves, ranges, legacy_ns, fast_ns);
+}
+
 void TestMemoryPoolReserveInsideReservation() {
 	const char*        test  = "MemoryPoolReserveInsideReservation";
 	constexpr uint64_t len   = SceKernelMemoryPoolReserveLen;
@@ -5992,6 +6017,7 @@ int main(int argc, char** argv) {
 		RunTest(TestAutomaticMemoryReuseAndAliases);
 		RunTest(TestAutomaticMemoryFragmentedMap);
 		RunTest(TestAutomaticMemoryResidentPackingAndDemotion);
+		RunTest(TestAutomaticFastReserveIndex);
 		RunTest(TestFragmentedMemoryPoolBacking);
 		RunTest(TestMemoryPoolMiddleDecommitAndReuse);
 		RunTest(TestMemoryPoolMultiRangeDecommit);
@@ -6155,7 +6181,8 @@ int main(int argc, char** argv) {
 	RunTest(TestExtendedAndUserMappingsDoNotAlias);
 	RunTest(TestAutomaticMemoryReuseAndAliases);
 	RunTest(TestAutomaticMemoryFragmentedMap);
-	RunTest(TestAutomaticMemoryResidentPackingAndDemotion);
+RunTest(TestAutomaticMemoryResidentPackingAndDemotion);
+	RunTest(TestAutomaticFastReserveIndex);
 	RunTest(TestMemoryPoolReserveInsideReservation);
 	RunTest(TestMemoryPoolAlignmentContracts);
 	RunTest(TestProsperoSampleMemoryPoolExpandCommit);
