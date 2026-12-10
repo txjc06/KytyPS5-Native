@@ -1,6 +1,7 @@
 #ifndef EMULATOR_SRC_GRAPHICS_NATIVE_GPU_NATIVEPM4_H_
 #define EMULATOR_SRC_GRAPHICS_NATIVE_GPU_NATIVEPM4_H_
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <string>
@@ -88,15 +89,15 @@ public:
 		}
 		return Add(off);
 	}
-	// Branchless inline dense writers (avoid out-of-line Add() on first write).
-	void SetDense(uint32_t off, uint32_t value) {
+// Branchless inline dense writers (avoid out-of-line Add() on first write).
+	[[gnu::always_inline]] void SetDense(uint32_t off, uint32_t value) {
 		const uint64_t bit  = 1ull << (off % 64u);
 		uint64_t&      word = m_present[off / 64u];
 		m_count += (word & bit) == 0 ? 1u : 0u;
 		word |= bit;
 		m_values[off] = value;
 	}
-	bool SetDenseChanged(uint32_t off, uint32_t value) {
+bool SetDenseChanged(uint32_t off, uint32_t value) {
 		const uint64_t bit  = 1ull << (off % 64u);
 		uint64_t&      word = m_present[off / 64u];
 		const bool     had  = (word & bit) != 0;
@@ -149,7 +150,7 @@ public:
 	[[nodiscard]] Iterator begin() const { return {this, 0, m_overflow.begin()}; }
 	[[nodiscard]] Iterator end() const { return {this, kDense, m_overflow.end()}; }
 
-private:
+protected:
 	[[nodiscard]] bool Has(uint32_t off) const { return ((m_present[off / 64] >> (off % 64)) & 1u) != 0; }
 	// operator[] for a register not held yet (kept out of line, so the common case inlines).
 	[[gnu::noinline]] uint32_t& Add(uint32_t off) {
@@ -167,6 +168,112 @@ private:
 	std::array<uint64_t, kDense / 64> m_present {};
 	std::map<uint32_t, uint32_t>      m_overflow;
 	size_t                            m_count = 0;
+};
+
+// A RegFile that knows which of its blocks of kBlock dense registers (one cache line of values) were handed out for
+// writing since it was last synced with its partner, so the two can be kept equal by copying those blocks only
+// (SyncFrom). KYTY_NATIVE_GPU_TRANSLATE_FAST: the translator's committed register files and its working copies of
+// them are such pairs; every other RegFile, Translate's own copies with the switch off included, is a plain one.
+// A copy, an assignment or a clear counts as a change of everything.
+class TrackedRegFile: public RegFile {
+public:
+	static constexpr uint32_t kBlock = kDense / 64;
+
+	TrackedRegFile() = default;
+	TrackedRegFile(const TrackedRegFile& o): RegFile(o) {}
+	TrackedRegFile& operator=(const TrackedRegFile& o) {
+		RegFile::operator=(o);
+		MarkAll();
+		return *this;
+	}
+	TrackedRegFile& operator=(const RegFile& o) {
+		RegFile::operator=(o);
+		MarkAll();
+		return *this;
+	}
+	TrackedRegFile& operator=(RegFile&& o) noexcept {
+		RegFile::operator=(std::move(o));
+		MarkAll();
+		return *this;
+	}
+
+	uint32_t& operator[](uint32_t off) {
+		Mark(off);
+		return RegFile::operator[](off);
+	}
+	[[gnu::always_inline]] void SetDense(uint32_t off, uint32_t value) {
+		m_dirty[off / kBlock] = 1;
+		RegFile::SetDense(off, value);
+	}
+	[[gnu::always_inline]] void Set(uint32_t off, uint32_t value) {
+		Mark(off);
+		RegFile::Set(off, value);
+	}
+	void emplace(uint32_t off, uint32_t value) {
+		if (count(off) == 0) {
+			(*this)[off] = value;
+		}
+	}
+	void clear() {
+		RegFile::clear();
+		MarkAll();
+	}
+
+	// Makes this file what `src` is by copying only the blocks either of the two changed since they were last synced
+	// with each other, and leaves both clean. Only for two files synced with each other alone.
+	TrackedRegFile& SyncFrom(TrackedRegFile& src) {
+		uint64_t blocks = 0;
+		for (uint32_t b = 0; b < kDense / kBlock; b++) {
+			blocks |= static_cast<uint64_t>((m_dirty[b] | src.m_dirty[b]) != 0 ? 1u : 0u) << b;
+		}
+		if (blocks == ~0ull) {
+			m_values  = src.m_values;
+			m_present = src.m_present;
+		} else {
+			for (uint64_t b = blocks; b != 0; b &= b - 1) {
+				const uint32_t first = static_cast<uint32_t>(std::countr_zero(b)) * kBlock;
+				std::copy_n(src.m_values.begin() + first, kBlock, m_values.begin() + first);
+			}
+			constexpr uint32_t kBlocksPerWord = 64 / kBlock;
+			constexpr uint64_t kWordBlocks    = (1ull << kBlocksPerWord) - 1u;
+			for (uint32_t w = 0; w < kDense / 64; w++) {
+				if (((blocks >> (w * kBlocksPerWord)) & kWordBlocks) != 0) {
+					m_present[w] = src.m_present[w];
+				}
+			}
+		}
+		if (m_overflow_dirty || src.m_overflow_dirty) {
+			m_overflow = src.m_overflow;
+		}
+		m_count = src.m_count;
+		m_dirty.fill(0);
+		src.m_dirty.fill(0);
+		m_overflow_dirty     = false;
+		src.m_overflow_dirty = false;
+		return *this;
+	}
+
+private:
+	void Mark(uint32_t off) {
+		if (off < kDense) {
+			m_dirty[off / kBlock] = 1;
+		} else {
+			m_overflow_dirty = true;
+		}
+	}
+	void MarkAll() {
+		m_dirty.fill(1);
+		m_overflow_dirty = true;
+	}
+
+	// uint16_t, not uint8_t: a char store may alias anything, and the compiler would reload whatever the caller's loop
+	// keeps in registers after every write.
+	std::array<uint16_t, kDense / kBlock> m_dirty = [] {
+		std::array<uint16_t, kDense / kBlock> all {};
+		all.fill(1);
+		return all;
+	}();
+	bool m_overflow_dirty = true;
 };
 
 struct Pm4TranslateStats {
@@ -1021,6 +1128,19 @@ public:
 	// shadow is left untouched past the point of failure (the caller skips this DCB natively). The
 	// shadow persists across calls.
 	Pm4TranslateResult Translate(std::span<const uint32_t> dcb);
+	// KYTY_NATIVE_GPU_TRANSLATE_FAST=1: Translate works on persistent copies of the register files that are kept in
+	// step with the committed ones block by block (RegFile::SyncFrom) instead of copying every file in and out per call,
+	// and takes a few cheaper forms of the same per-packet work. Same IB, same results and same translator state
+	// (tests/NativeGpuPm4TranslatorTests.cpp translates with both and compares). Off by default; the setter is for
+	// those tests and the bench.
+	static bool TranslateFastDefault();
+	// For tests: what translators constructed from now on take (0 or 1), or the environment's again (-1).
+	static void OverrideTranslateFastDefault(int on);
+	void        SetTranslateFast(bool on) { m_fast = on; }
+	// A hash of every piece of state a Translate call leaves for later calls and for the backend (the register copies,
+	// their writers and S's valid bits, the push state, the CP draw state, the display-DCC bookkeeping, sequence
+	// numbers): two translators fed the same calls must agree on it.
+	[[nodiscard]] uint64_t StateDigest() const;
 
 	// Drops the shadowed state (e.g. after a context reset forces a fresh context).
 	void ResetShadow();
@@ -1470,6 +1590,8 @@ public:
 	enum class RegWriter : uint8_t { Seed = 0, Set, Table, Expanded, Insert, Gpu };
 
 private:
+	template <bool kFast>
+	Pm4TranslateResult TranslateImpl(std::span<const uint32_t> dcb);
 	void     EmitPreamble(std::vector<uint32_t>& ib, Pm4TranslateStats& stats, const RegFile& cx, const RegFile& sh,
 	                      const RegFile& uc, const Pm4CpDrawState& cp) const;
 	void     EmitShadowPreamble(std::vector<uint32_t>& ib, Pm4TranslateStats& stats, const RegFile& cx, const RegFile& sh,
@@ -1491,15 +1613,15 @@ private:
 	                         const std::bitset<RegFile::kDense>& valid) const;
 	uint32_t PatchContext(uint32_t offset, uint32_t value) const; // applies the depth experiment
 
-	RegFile                      m_cx; // context registers (SET_CONTEXT_REG space)
+	TrackedRegFile               m_cx; // context registers (SET_CONTEXT_REG space)
 	RegFile                      m_cx_defaults; // what a context clear restores (the seeded defaults)
-	RegFile                      m_saved_cx;    // context pushed by an Agc context-state push
+	TrackedRegFile               m_saved_cx;    // context pushed by an Agc context-state push
 	bool                         m_cx_pushed = false;
 	// A push a title's COND_EXEC range left open: pushed only where the CP ran that range, so where its flag was set
 	// (the translator's push_cond, 0 when the push state is the same either way).
 	uint64_t                     m_push_cond = 0;
-	RegFile                      m_sh; // SH registers (SET_SH_REG space)
-	RegFile                      m_uc; // whitelisted UCONFIG registers
+TrackedRegFile               m_sh; // SH registers (SET_SH_REG space)
+	TrackedRegFile               m_uc; // whitelisted UCONFIG registers
 	Pm4CpDrawState               m_cp; // CP draw state where the next DCB starts
 	bool                         m_gds = false;
 	DepthDebugMode               m_depth_mode = DepthDebugMode::None;
@@ -1604,6 +1726,11 @@ private:
 	// Context registers S has a value for: the seed's, and every one written since (committed with the copy).
 	std::bitset<RegFile::kDense>         m_cp_valid_cx;
 	std::bitset<RegFile::kDense>         m_saved_valid_cx; // m_cp_valid_cx at the GPU push
+	bool                                 m_fast = TranslateFastDefault(); // SetTranslateFast
+	// KYTY_NATIVE_GPU_TRANSLATE_FAST: Translate's working copies of m_cx, m_saved_cx, m_sh and m_uc. Each is synced
+	// from its committed file when a call starts (a refused call's changes are undone there) and the committed file
+	// from it when the call succeeds; only these two pairs ever sync with each other.
+	TrackedRegFile                       m_tx_cx, m_tx_saved_cx, m_tx_sh, m_tx_uc;
 	// Scratch Translate writes before it reads it within the same call, kept here so a call does not construct it
 	// (tens of KiB zeroed per call before): the registers and writers where a title's COND_EXEC range began, and the
 	// display copies SetDisplayCopies' callback fills.

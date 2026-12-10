@@ -3567,7 +3567,107 @@ LodStatsHandoff& LodStatsReports() {
 	return handoff;
 }
 
+namespace {
+std::atomic<int> g_translate_fast_override {-1}; // Pm4Translator::OverrideTranslateFastDefault
+} // namespace
+
+bool Pm4Translator::TranslateFastDefault() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_NATIVE_GPU_TRANSLATE_FAST");
+		return v != nullptr && v[0] == '1';
+	}();
+	const int forced = g_translate_fast_override.load(std::memory_order_relaxed);
+	return forced >= 0 ? forced != 0 : on;
+}
+
+void Pm4Translator::OverrideTranslateFastDefault(int on) {
+	g_translate_fast_override.store(on, std::memory_order_relaxed);
+}
+
+uint64_t Pm4Translator::StateDigest() const {
+	uint64_t h   = 0xcbf29ce484222325ull;
+	auto     add = [&](const void* p, size_t bytes) {
+		const auto* b = static_cast<const uint8_t*>(p);
+		for (size_t i = 0; i < bytes; i++) {
+			h = (h ^ b[i]) * 0x100000001b3ull;
+		}
+	};
+	auto value = [&](uint64_t v) { add(&v, sizeof(v)); };
+	auto regs  = [&](const RegFile& f) {
+		value(f.size());
+		for (const auto& [off, v]: f) {
+			value((static_cast<uint64_t>(off) << 32u) | v);
+		}
+	};
+	auto bits = [&](const std::bitset<RegFile::kDense>& b) {
+		for (uint32_t i = 0; i < RegFile::kDense; i += 64) {
+			uint64_t w = 0;
+			for (uint32_t j = 0; j < 64; j++) {
+				w |= (b[i + j] ? 1ull : 0ull) << j;
+			}
+			value(w);
+		}
+	};
+	regs(m_cx);
+	regs(m_cx_defaults);
+	regs(m_saved_cx);
+	regs(m_sh);
+	regs(m_uc);
+	value(m_cx_pushed ? 1u : 0u);
+	value(m_push_cond);
+	value(m_cp.num_instances);
+	value(m_cp.index_base);
+	value(m_cp.index_size);
+	value(m_cp.index_set ? 1u : 0u);
+	value(m_cp.draw_base);
+	value(m_cp.dispatch_base);
+	value(m_cp.dispatch_set ? 1u : 0u);
+	add(m_writer_cx.data(), m_writer_cx.size());
+	add(m_writer_sh.data(), m_writer_sh.size());
+	add(m_writer_uc.data(), m_writer_uc.size());
+	add(m_saved_writer_cx.data(), m_saved_writer_cx.size());
+	bits(m_cp_valid_cx);
+	bits(m_saved_valid_cx);
+	value(m_display_dcc_off);
+	value(m_display_dcc_gpu);
+	value(m_saved_display_dcc_gpu);
+	add(m_display_dcc_info.data(), m_display_dcc_info.size() * sizeof(uint32_t));
+	for (uint32_t op: m_dropped_seen) {
+		value(op);
+	}
+	value(m_fence_seq);
+	value(m_time_spans);
+	value(m_time_waits);
+	value(m_time_wait_info.size());
+	for (const auto& w: m_time_wait_info) {
+		value(w.addr);
+		value(w.ref);
+		value(w.draws);
+	}
+	for (const auto& sp: m_time_span_info) {
+		value(sp.waits_from);
+		value(sp.waits_to);
+	}
+	value(m_source.size());
+	value(m_inject_wait_va);
+	value(m_inject_shader_va);
+	value(m_cp_shadow_force_load ? 1u : 0u);
+	value(m_lod_tables.size());
+	value(m_lod_stages.size());
+	// The compact-reference bits as the call left them (what the next one clears). Not m_bucket_lo and m_bucket_hi: after
+	// a refused call KYTY_NATIVE_GPU_TRANSLATE_FAST leaves them over every word instead of the words set, which the
+	// next call's clear reads alone.
+	add(m_bucket_bits.data(), m_bucket_bits.size() * sizeof(uint64_t));
+	return h;
+}
+
 Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
+	return m_fast ? TranslateImpl<true>(dcb) : TranslateImpl<false>(dcb);
+}
+
+template <bool kFast>
+Pm4TranslateResult Pm4Translator::TranslateImpl(std::span<const uint32_t> dcb) {
+	constexpr bool fast = kFast; // KYTY_NATIVE_GPU_TRANSLATE_FAST (TranslateFastDefault, SetTranslateFast)
 	if (CondLogOn()) {
 		CondLogSample();
 	}
@@ -3627,31 +3727,27 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 
 	// A scratch copy of the shadow so a refusal mid-DCB does not leave it half-updated.
 	// (Unknown packets are collected in r.unknown_ops and refuse the DCB once the walk is done.)
-	auto                   cx        = m_cx;
-	std::optional<RegFile> saved_cx;
-	if (m_cx_pushed) {
-		saved_cx = m_saved_cx;
-	}
-	auto get_saved_cx = [&]() -> RegFile& {
-		if (!saved_cx) {
-			saved_cx.emplace();
-		}
-		return *saved_cx;
-	};
-	bool cx_pushed = m_cx_pushed;
+// KYTY_NATIVE_GPU_TRANSLATE_FAST: the scratch copies are the translator's own working files, synced from the
+	// committed ones block by block (a refused call's changes are undone by the next sync), instead of four full copies
+	// in and out of every call.
+	// Off: the copies below are locals, as before.
+	using RegCopy       = std::conditional_t<fast, TrackedRegFile&, RegFile>;
+	RegCopy cx          = fast ? m_tx_cx.SyncFrom(m_cx) : m_cx;
+	RegCopy saved_cx    = fast ? m_tx_saved_cx.SyncFrom(m_saved_cx) : m_saved_cx;
+	bool    cx_pushed   = m_cx_pushed;
 	// A push left open by a title's COND_EXEC range (cond_settle_regs): its flag, else 0. Where the CP ran that range
 	// the context is pushed (cx_pushed, saved_cx), where it skipped it it is not.
 	uint64_t push_cond = m_push_cond;
-	auto     sh        = m_sh;
-	auto     uc        = m_uc;
-	auto     cp        = m_cp;
+	RegCopy sh = fast ? m_tx_sh.SyncFrom(m_sh) : m_sh;
+	RegCopy uc = fast ? m_tx_uc.SyncFrom(m_uc) : m_uc;
+	auto    cp = m_cp;
 	// CP shadowing (SetCpShadow): the preambles turn it on and LOAD from S. Who last wrote each register since
 	// S was seeded is kept for CompareCpShadow, committed with the copy (nothing is tracked with it off).
 	const bool                           cp_shadow = CpShadow() != CpShadowMode::Off;
 	std::array<uint8_t, RegFile::kDense> wcx, wsh, wuc, saved_wcx;
 	std::bitset<RegFile::kDense>         vcx, saved_vcx;
 	// After a shadow preamble (CLEAR_STATE, then LOADs of the keys) S holds the GPU's value only for the keys.
-	if (cp_shadow) {
+if (cp_shadow) {
 		wcx = m_writer_cx;
 		wsh = m_writer_sh;
 		wuc = m_writer_uc;
@@ -3659,17 +3755,36 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 			saved_wcx = m_saved_writer_cx;
 			saved_vcx = m_saved_valid_cx;
 		}
-		for (uint32_t w = 0; w < RegFile::kDense / 64u; w++) {
-			for (uint64_t bits = cx.PresentBits(w); bits != 0; bits &= bits - 1u) {
-				vcx.set(w * 64u + static_cast<uint32_t>(std::countr_zero(bits)));
+	}
+	// S's valid bits are the copy's dense keys (here and after a segment's shadow preamble).
+	auto valid_from_keys = [&]() {
+		vcx.reset();
+		if constexpr (fast) {
+			for (uint32_t w = 0; w < RegFile::kDense / 64; w++) { // from the presence bits instead of a walk over the values
+				for (uint64_t bits = cx.PresentBits(w); bits != 0; bits &= bits - 1) {
+					vcx[w * 64 + static_cast<uint32_t>(std::countr_zero(bits))] = true;
+				}
+			}
+		} else {
+			for (const auto& [off, value]: cx) {
+				if (off < RegFile::kDense) {
+					vcx.set(off);
+				}
 			}
 		}
+	};
+	if (cp_shadow) {
+		valid_from_keys();
 	}
 	uint8_t    dcc_done  = 0; // MRT slots the GPU's display-DCC fix did since their registers changed or a preamble ran
 	// What a context register's writer also changes (out of line: the SH and UCONFIG writes, most of them, only
 	// store the kind).
 	auto       cx_written = [this, &vcx, &dcc_done](uint32_t off, RegWriter kind) {
-        vcx.set(off);
+        if constexpr (fast) {
+            vcx[off] = true; // off < kDense: set() without its range check, which stayed a call
+        } else {
+            vcx.set(off);
+        }
         const uint8_t flags = kCxFlags[off];
         if ((flags & kCxDccFix) != 0) {
             dcc_done &= static_cast<uint8_t>(~DccFixSlots(off));
@@ -3831,10 +3946,44 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 		const uint64_t ext = bucket - (kExtBase >> kBucketShift);
 		return bucket >= (kExtBase >> kBucketShift) && ext < kExtBuckets ? kLowBuckets + ext : ~0ull;
 	};
+	// KYTY_NATIVE_GPU_TRANSLATE_FAST: m_bucket_lo and m_bucket_hi, which add_buckets' word path leaves alone. A call that
+	// gets to the end takes them from the words (the paths that still move them are kept in); any other way out leaves
+	// them over every word, so the next call clears all a refused one set. Only the clear and the scan read them.
+	struct BucketBounds {
+		Pm4Translator* t;
+		bool           open;
+		~BucketBounds() {
+			if (open) {
+				t->m_bucket_lo = 0;
+				t->m_bucket_hi = t->m_bucket_bits.size();
+			}
+		}
+	} bucket_bounds {this, fast && m_compact_refs};
 	// Compact refs: the buckets of [addr, addr + size) (size 0: one byte).
 	auto add_buckets = [&](uint64_t addr, uint64_t size) {
 		const uint64_t first = addr >> kBucketShift;
 		const uint64_t last  = (addr + (size != 0 ? size : 1) - 1) >> kBucketShift;
+		if (fast && first <= last && last < kLowBuckets) {
+			// KYTY_NATIVE_GPU_TRANSLATE_FAST: the same bits as the loop below, a word at a time (a reference spans one to
+			// three buckets, which the loop set with a read-modify-write of the same word each). Every word in the range
+			// gets a bit, so the bounds the min and max would give are the lowest and highest word with one: taken once
+			// at the end (bucket_bounds) instead of per call.
+			const uint64_t fw   = first / 64;
+			const uint64_t lw   = last / 64;
+			const uint64_t head = ~0ull << (first % 64);
+			const uint64_t tail = ~0ull >> (63 - last % 64);
+			uint64_t*      bits = m_bucket_bits.data();
+			if (fw == lw) {
+				bits[fw] |= head & tail;
+			} else {
+				bits[fw] |= head;
+				for (uint64_t w = fw + 1; w < lw; w++) {
+					bits[w] = ~0ull;
+				}
+				bits[lw] |= tail;
+			}
+			return; // m_bucket_lo and m_bucket_hi: bucket_bounds
+		}
 		if (last < kLowBuckets) { // the low window, where nearly every reference is: its buckets are the bit indices
 			for (uint64_t b = first; b <= last; b++) {
 				m_bucket_bits[b / 64] |= 1ull << (b % 64);
@@ -4122,6 +4271,34 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 		}
 		if (m_find_hi > m_find_lo) {
 			find_refs();
+		}
+		if (fast && all_sh_dirty && m_collect_refs) {
+			// The first state collection of the call takes every user-data register the copy holds. Nothing is seen yet
+			// in this call, so the walks below would mark each of them dirty, record it as seen with its value and take
+			// its references (the pair with an upper neighbour the copy holds; a lower neighbour is always dirty too):
+			// the same, straight from the presence bits, with the registers written before it cleaned up as the walks
+			// would leave them.
+			auto ud_held = [&](uint32_t off) {
+				return off < RegFile::kDense && ((sh.PresentBits(off / 64) & kShUserDataBits[off / 64]) >> (off % 64) & 1u) != 0;
+			};
+			for (uint32_t w = 0; w < RegFile::kDense / 64; w++) {
+				const uint64_t held = sh.PresentBits(w) & kShUserDataBits[w];
+				ud_seen[w] |= held;
+				for (uint64_t bits = held; bits != 0; bits &= bits - 1) {
+					const uint32_t off   = w * 64 + static_cast<uint32_t>(std::countr_zero(bits));
+					const uint32_t value = *sh.Find(off);
+					ud_seen_value[off]   = value;
+					add_ud_ref(static_cast<uint64_t>(value) << 8u, m_guess_span, false);
+					if (ud_held(off + 1)) {
+						add_pair(value, *sh.Find(off + 1));
+					}
+				}
+			}
+			for (uint32_t off: dirty_sh) {
+				dirty_sh_bits[off / 64] &= ~(1ull << (off % 64));
+			}
+			dirty_sh.clear();
+			all_sh_dirty = false;
 		}
 		if (all_sh_dirty) {
 			for (uint32_t w = 0; m_collect_refs && w < RegFile::kDense / 64; w++) { // mark_sh takes only dense user data
@@ -4868,12 +5045,7 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 		s.held  = true;
 		s.cp_shadow_head = cp_shadow;
 		if (cp_shadow) { // its preamble: S holds the GPU's value for the keys at the cut only
-			vcx.reset();
-			for (const auto& [off, value]: cx) {
-				if (off < RegFile::kDense) {
-					vcx.set(off);
-				}
-			}
+			valid_from_keys();
 			dcc_done = 0;
 		}
 		s.wait  = w;
@@ -6469,11 +6641,14 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 					const uint32_t base = bptr[0];
 					const uint32_t last = base + body_count - 2;
 					for (uint32_t i = 1; i < body_count; i++) {
-						const uint32_t off = base + (i - 1);
-						sh.Set(off, bptr[i]);
-						mark_sh(off, bptr[i]);
-						writer(wsh, off, RegWriter::Set);
-						unchanged = unchanged && PatchSh(off, bptr[i]) == bptr[i];
+if constexpr (fast) {
+							sh.Set(base + (i - 1), bptr[i]);
+						} else {
+							sh[base + (i - 1)] = bptr[i];
+						}
+						mark_sh(base + (i - 1), bptr[i]);
+						writer(wsh, base + (i - 1), RegWriter::Set);
+						unchanged = unchanged && PatchSh(base + (i - 1), bptr[i]) == bptr[i];
 					}
 					reg_write = body_count >= 2;
 					// A shader address needs its PGM_LO and PGM_HI: once per range that touches either (most ranges are user
@@ -6636,10 +6811,18 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 						const uint32_t off   = Normalize(raw);
 						// Most registers have no side effect and no patch: the copy, the writer and S's valid bit.
 						if (raw < RegFile::kDense && kCxFlags[raw] == 0) {
-							cx.SetDense(raw, value);
+if constexpr (fast) {
+								cx.SetDense(raw, value);
+							} else {
+								cx[raw] = value;
+							}
 							if (cp_shadow) {
 								wcx[raw] = static_cast<uint8_t>(RegWriter::Table);
-								vcx.set(raw);
+								if constexpr (fast) {
+									vcx[raw] = true;
+								} else {
+									vcx.set(raw);
+								}
 							}
 							loaded++;
 							continue;
@@ -6661,7 +6844,11 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 						const uint32_t value = pairs[2 * i + 1];
 						// No program address, no NOP and no patch (user data mostly): the copy, mark_sh, the writer.
 						if (raw < RegFile::kDense && (kShFlags[raw] & (kShProgram | kShSpecial)) == 0) {
-							sh.SetDense(raw, value);
+if constexpr (fast) {
+								sh.SetDense(raw, value);
+							} else {
+								sh[raw] = value;
+							}
 							if ((kShFlags[raw] & kShUserData) != 0) {
 								mark_sh(raw, value);
 							}
@@ -7988,16 +8175,19 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 		start_sh = m_sh;
 		start_uc = m_uc;
 	}
-	m_cx = std::move(cx);
-	if (cx_pushed && saved_cx) {
-		m_saved_cx = std::move(*saved_cx);
-	} else if (m_cx_pushed) {
-		m_saved_cx.clear();
+	if constexpr (fast) {
+		m_cx.SyncFrom(cx);
+		m_saved_cx.SyncFrom(saved_cx);
+		m_sh.SyncFrom(sh);
+		m_uc.SyncFrom(uc);
+	} else {
+		m_cx       = std::move(cx);
+		m_saved_cx = std::move(saved_cx);
+		m_sh       = std::move(sh);
+		m_uc       = std::move(uc);
 	}
 	m_cx_pushed = cx_pushed;
 	m_push_cond = push_cond;
-	m_sh        = std::move(sh);
-	m_uc        = std::move(uc);
 	if (cp_shadow) {
 		m_writer_cx   = wcx;
 		m_writer_sh   = wsh;
@@ -8189,14 +8379,52 @@ Pm4TranslateResult Pm4Translator::Translate(std::span<const uint32_t> dcb) {
 	r.refs = std::move(refs);
 	if (m_compact_refs) {
 		size_t buckets = 0;
-		for (size_t w = m_bucket_lo; w < m_bucket_hi; w++) {
+		for (size_t w = m_bucket_lo; !fast && w < m_bucket_hi; w++) {
 			buckets += static_cast<size_t>(std::popcount(m_bucket_bits[w]));
 		}
-		r.ref_buckets.reserve(buckets);
-		for (size_t w = m_bucket_lo; w < m_bucket_hi; w++) {
-			for (uint64_t bits = m_bucket_bits[w]; bits != 0; bits &= bits - 1) {
-				const uint64_t i = w * 64 + static_cast<uint64_t>(__builtin_ctzll(bits));
-				r.ref_buckets.push_back(static_cast<uint32_t>(i < kLowBuckets ? i : (kExtBase >> kBucketShift) + i - kLowBuckets));
+		if constexpr (fast) {
+			// The same list, written in place: a word's buckets all lie in one window. The words between the low window's
+			// last bucket and the extended one's first are mostly 0, and the span often crosses both: eight at a time.
+			constexpr size_t kWords = (kLowBuckets + kExtBuckets) / 64;
+			std::array<uint16_t, kWords> nonzero; // the indices of the words with a bit, the first `n`
+			size_t                        n       = 0;
+			const uint64_t*               bits_at = m_bucket_bits.data();
+			static_assert(kWords % 8 == 0);
+			for (size_t w = 0; w < kWords; w += 8) {
+				const uint64_t* p = bits_at + w;
+				if ((p[0] | p[1] | p[2] | p[3] | p[4] | p[5] | p[6] | p[7]) == 0) {
+					continue;
+				}
+				for (size_t k = 0; k < 8; k++) {
+					nonzero[n] = static_cast<uint16_t>(w + k);
+					n += p[k] != 0 ? 1u : 0u;
+				}
+			}
+			if (n != 0) {
+				m_bucket_lo = std::min<size_t>(m_bucket_lo, nonzero[0]);
+				m_bucket_hi = std::max<size_t>(m_bucket_hi, nonzero[n - 1] + 1u);
+			}
+			bucket_bounds.open = false;
+			buckets            = 0;
+			for (size_t i = 0; i < n; i++) {
+				buckets += static_cast<size_t>(std::popcount(bits_at[nonzero[i]]));
+			}
+			r.ref_buckets.resize(buckets);
+			uint32_t* out = r.ref_buckets.data();
+			for (size_t i = 0; i < n; i++) {
+				const uint64_t nz = nonzero[i];
+				const uint64_t base = nz < kLowBuckets / 64 ? nz * 64 : (kExtBase >> kBucketShift) + nz * 64 - kLowBuckets;
+				for (uint64_t bits = bits_at[nz]; bits != 0; bits &= bits - 1) {
+					*out++ = static_cast<uint32_t>(base + static_cast<uint64_t>(std::countr_zero(bits)));
+				}
+			}
+		} else {
+			r.ref_buckets.reserve(buckets);
+			for (size_t w = m_bucket_lo; w < m_bucket_hi; w++) {
+				for (uint64_t bits = m_bucket_bits[w]; bits != 0; bits &= bits - 1) {
+					const uint64_t i = w * 64 + static_cast<uint64_t>(__builtin_ctzll(bits));
+					r.ref_buckets.push_back(static_cast<uint32_t>(i < kLowBuckets ? i : (kExtBase >> kBucketShift) + i - kLowBuckets));
+				}
 			}
 		}
 	}
