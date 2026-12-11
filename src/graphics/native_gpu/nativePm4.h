@@ -227,6 +227,15 @@ public:
 		}
 		RegFile::SetDenseRange(first, values, n);
 	}
+	// Translate's changed-only writers (SetChanged) bypass SetDense in RegFile, so mark here too.
+	[[gnu::always_inline]] bool SetDenseChanged(uint32_t off, uint32_t value) {
+		m_dirty[off / kBlock] = 1;
+		return RegFile::SetDenseChanged(off, value);
+	}
+	bool SetChanged(uint32_t off, uint32_t value) {
+		Mark(off);
+		return RegFile::SetChanged(off, value);
+	}
 	void emplace(uint32_t off, uint32_t value) {
 		if (count(off) == 0) {
 			(*this)[off] = value;

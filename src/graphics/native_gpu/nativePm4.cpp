@@ -4486,7 +4486,7 @@ if (cp_shadow) {
 		stats.cp_shadow_pushes++;
 	};
 	auto gpu_pop = [&]() {
-		auto& scx = get_saved_cx();
+		auto& scx = saved_cx;
 		// P holds S as it was at the push: the registers it had a value for then are LOADed. One first written
 		// inside the window has no pushed value in P; it gets the CPU pop's 0 when the copy holds it.
 		EmitCpShadowPop(body, scx, cx, saved_vcx);
@@ -4534,9 +4534,8 @@ if (cp_shadow) {
 					if (gpu_pushpop) {
 						gpu_pop();
 					} else {
-						switch_context(get_saved_cx());
+						switch_context(saved_cx);
 					}
-					saved_cx.reset();
 					cx_pushed = false;
 				}
 				break;
@@ -5428,7 +5427,6 @@ if (cp_shadow) {
 		}
 		if (!cond.active) {
 			if (push_cond != 0 && operation != 2u) {
-				saved_cx.reset();
 				cx_pushed = false;
 			}
 			push_cond = 0;
@@ -6126,10 +6124,11 @@ if (cp_shadow) {
 		const char* v = std::getenv("KYTY_NATIVE_GPU_WATCH_ADDR");
 		return v == nullptr || std::strtoull(v, nullptr, 0) == 0;
 	}();
-	const bool sh_loop = fast && watch_off && !m_compute_ring && !cs_guards && m_skip_ops.empty() && m_force_refuse.empty();
+	const bool sh_loop = fast && watch_off && !m_compute_ring && !cs_guards && m_skip_ps.empty() && m_skip_ops.empty() &&
+	                     m_force_refuse.empty();
 	while (dw < dcb.size()) {
 		if constexpr (fast) {
-			while (sh_loop && direct && !cond.active && labels_ahead.empty() && dw < dcb.size()) {
+			while (sh_loop && direct && !cond.active && dw < dcb.size()) {
 				const uint32_t header = dcb[dw];
 				if ((header & 0xc000ff00u) != ((3u << 30u) | (IT_SET_SH_REG << 8u)) || (header & 0x3fffff00u) == 0x3fff1000u) {
 					break;

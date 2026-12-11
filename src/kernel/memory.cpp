@@ -1872,8 +1872,11 @@ bool PhysicalMemory::FindResidentAutomaticFit(uint64_t size, uint64_t block, uin
 // legacy code; everything else still runs the legacy code. =2 runs both and compares, logging the first mismatch
 // to stderr and keeping the legacy result. =0 (default): the legacy code only, and the index is dropped.
 bool PhysicalMemory::ReserveAutomatic(uint64_t size, PhysicalRanges* ranges) {
-	static const Common::Live::Int fast_flag("KYTY_AMM_FAST_RESERVE", 0);
-	int                            mode = fast_flag.Get();
+	static const int fast_mode = [] {
+		const char* v = std::getenv("KYTY_AMM_FAST_RESERVE");
+		return v != nullptr ? std::atoi(v) : 0;
+	}();
+	int mode = fast_mode;
 #if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
 	if (m_test_fast_reserve >= 0) {
 		mode = m_test_fast_reserve;
@@ -1896,10 +1899,13 @@ bool PhysicalMemory::ReserveAutomatic(uint64_t size, PhysicalRanges* ranges) {
 		}
 		return v != nullptr && v[0] == '1';
 	}();
-	static const Common::Live::Int resident_pack_flag("KYTY_AMM_RESIDENT_PACK", 1);
-	const uint64_t                 block = AutomaticBlockSize();
-	uint64_t                       at    = 0;
-	const bool fast = !first_fit && resident_pack_flag.Get() != 0 && AutomaticHasResidencyTracking() && block != 0 &&
+	static const bool resident_pack_flag = [] {
+		const char* v = std::getenv("KYTY_AMM_RESIDENT_PACK");
+		return v == nullptr || v[0] != '0';
+	}();
+	const uint64_t block = AutomaticBlockSize();
+	uint64_t       at    = 0;
+	const bool fast = !first_fit && resident_pack_flag && AutomaticHasResidencyTracking() && block != 0 &&
 	                  size != 0 && size <= block && ranges->empty() && FindResidentAutomaticFit(size, block, &at);
 	if (fast && mode == 1) {
 #if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
