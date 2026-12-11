@@ -350,12 +350,15 @@ struct PthreadMutexPrivate {
 		std::condition_variable cv;
 		Waiter*                 previous = nullptr;
 		Waiter*                 next     = nullptr;
+		bool                    starving = false;   // waited past the starvation limit: unlocks hand off to it
 	};
 	uint8_t                 reserved[256];
 	std::string             name;
 	std::mutex              m;
-	Pthread                 owner     = nullptr;
-	uint32_t                count     = 0;
+	std::atomic<Pthread>    owner     = nullptr;
+	uint32_t                count     = 0;       // touched only by the owner
+	std::atomic<uint32_t>   waiters   = 0;       // threads queued in NativeMutexLock (changed under `m`)
+	std::atomic<uint32_t>   starving  = 0;       // of those, the ones past the starvation limit (changed under `m`)
 	int                     type      = 1;
 	int                     pprotocol = PTHREAD_PRIO_NONE;
 	Waiter*                 first_waiter = nullptr;
@@ -1711,15 +1714,62 @@ static void NativeMutexRemoveWaiter(PthreadMutexPrivate* mutex,
 	}
 }
 
+// Guest mutexes let a thread take a free mutex at once (as the PS5's do), instead of handing it on unlock to the
+// first waiter: a handoff to a sleeping thread leaves the mutex owned while the host wakes that thread (tens of
+// microseconds), and every other thread queues behind it. A job system whose threads take a queue mutex for a few
+// nanoseconds hundreds of thousands of times a second then spends its time asleep in that convoy. Now an unlock
+// frees the mutex and wakes the first waiter, which takes it if nobody got there first and otherwise waits again;
+// a contended lock spins briefly before it queues. A waiter that keeps losing to threads that take the mutex again
+// and again (a job loop) would starve, so one that has waited past the starvation limit gets the old handoff: the
+// next unlock gives the mutex straight to the first waiter while any waiter is starving (as Go's sync.Mutex does).
+// KYTY_GUEST_MUTEX_SPIN=N: tries before a contended lock sleeps (default 256, 0 sleeps at once).
+// KYTY_GUEST_MUTEX_STARVE_US=N: the starvation limit (default 1000 us).
+static int GuestMutexSpin() {
+	static const int spin = [] {
+		const char* v = std::getenv("KYTY_GUEST_MUTEX_SPIN");
+		return v != nullptr && v[0] != '\0' ? std::max(0, std::atoi(v)) : 256;
+	}();
+	return spin;
+}
+
+static std::chrono::microseconds GuestMutexStarveLimit() {
+	static const auto limit = [] {
+		const char* v = std::getenv("KYTY_GUEST_MUTEX_STARVE_US");
+		return std::chrono::microseconds(v != nullptr && v[0] != '\0' ? std::max(0, std::atoi(v)) : 1000);
+	}();
+	return limit;
+}
+
+static inline void GuestMutexPause() {
+#if defined(__x86_64__) || defined(__i386__)
+	__builtin_ia32_pause();
+#endif
+}
+
+static bool NativeMutexTryTake(PthreadMutexPrivate* mutex, Pthread self) {
+	Pthread expected = nullptr;
+	if (mutex->owner.compare_exchange_strong(expected, self, std::memory_order_acquire,
+	                                         std::memory_order_relaxed)) {
+		mutex->count = 1;
+		return true;
+	}
+	return false;
+}
+
+// The first queued waiter, woken when the mutex is free (`m` held).
+static void NativeMutexWakeFirst(PthreadMutexPrivate* mutex) {
+	if (mutex->first_waiter != nullptr && mutex->owner.load(std::memory_order_seq_cst) == nullptr) {
+		mutex->first_waiter->cv.notify_one();
+	}
+}
+
 static int NativeMutexLock(PthreadMutexPrivate* mutex, KernelUseconds* timeout_us) {
 	EXIT_IF(mutex == nullptr);
 
 	auto* self = g_pthread_self;
 	EXIT_NOT_IMPLEMENTED(self == nullptr);
 
-	std::unique_lock lock(mutex->m);
-
-	if (mutex->owner == self) {
+	if (mutex->owner.load(std::memory_order_relaxed) == self) {
 		if (mutex->type == 2) {
 			if (mutex->count == UINT32_MAX) {
 				return EAGAIN;
@@ -1730,14 +1780,20 @@ static int NativeMutexLock(PthreadMutexPrivate* mutex, KernelUseconds* timeout_u
 		return EDEADLK;
 	}
 
-	if (mutex->owner == nullptr) {
-		mutex->owner = self;
-		mutex->count = 1;
+	if (NativeMutexTryTake(mutex, self)) {
 		return OK;
 	}
 	if (timeout_us != nullptr && *timeout_us == 0) {
 		return ETIMEDOUT;
 	}
+	for (int i = GuestMutexSpin(); i > 0; i--) {
+		GuestMutexPause();
+		if (mutex->owner.load(std::memory_order_relaxed) == nullptr && NativeMutexTryTake(mutex, self)) {
+			return OK;
+		}
+	}
+
+	std::unique_lock lock(mutex->m);
 
 	// Guest mutex waits are not cancellation points, unlike the host condition wait.
 	int previous_cancel_state = 0;
@@ -1751,28 +1807,54 @@ static int NativeMutexLock(PthreadMutexPrivate* mutex, KernelUseconds* timeout_u
 		mutex->first_waiter = &waiter;
 	}
 	mutex->last_waiter = &waiter;
-	if (mutex->pprotocol == PTHREAD_PRIO_INHERIT && mutex->owner != nullptr) {
-		GuestRtBoost(mutex->owner, self->attr->guest_priority);
-	}
+	// Seen by an unlock that frees the mutex after this (it then wakes the first waiter), or this thread sees the
+	// mutex free in the take below.
+	mutex->waiters.fetch_add(1, std::memory_order_seq_cst);
 	const auto deadline = timeout_us != nullptr
 	                          ? std::chrono::steady_clock::now() +
 	                                std::chrono::microseconds(*timeout_us)
 	                          : std::chrono::steady_clock::time_point::max();
-	int result = OK;
-	while (mutex->owner != self) {
+	Pthread    boosted  = nullptr;
+	int        result   = OK;
+	const auto enqueued = std::chrono::steady_clock::now();
+	for (;;) {
+		if (mutex->owner.load(std::memory_order_acquire) == self) {
+			break; // handed off by an unlock (this thread was starving)
+		}
+		if (NativeMutexTryTake(mutex, self)) {
+			break;
+		}
+		if (mutex->pprotocol == PTHREAD_PRIO_INHERIT) {
+			if (Pthread owner = mutex->owner.load(std::memory_order_relaxed); owner != nullptr && owner != boosted) {
+				GuestRtBoost(owner, self->attr->guest_priority);
+				boosted = owner;
+			}
+		}
 		const auto now = std::chrono::steady_clock::now();
 		if (now >= deadline) {
-			NativeMutexRemoveWaiter(mutex, &waiter);
 			result = ETIMEDOUT;
 			break;
 		}
+		if (!waiter.starving && now - enqueued >= GuestMutexStarveLimit()) {
+			waiter.starving = true;
+			mutex->starving.fetch_add(1, std::memory_order_seq_cst);
+		}
 		waiter.cv.wait_until(lock, std::min(deadline, now +
 		    std::chrono::microseconds(SignalApcPollMicros())));
-		if (mutex->owner != self) {
+		if (mutex->owner.load(std::memory_order_relaxed) != nullptr) {
 			lock.unlock();
 			KernelPollPendingSignalsForCurrentThread();
 			lock.lock();
 		}
+	}
+	NativeMutexRemoveWaiter(mutex, &waiter);
+	mutex->waiters.fetch_sub(1, std::memory_order_seq_cst);
+	if (waiter.starving) {
+		mutex->starving.fetch_sub(1, std::memory_order_seq_cst);
+	}
+	if (result != OK) {
+		// A wake meant for this thread passes on to the next waiter.
+		NativeMutexWakeFirst(mutex);
 	}
 	lock.unlock();
 	pthread_setcancelstate(previous_cancel_state, nullptr);
@@ -1785,9 +1867,7 @@ static int NativeMutexTrylock(PthreadMutexPrivate* mutex) {
 	auto* self = g_pthread_self;
 	EXIT_NOT_IMPLEMENTED(self == nullptr);
 
-	std::unique_lock lock(mutex->m);
-
-	if (mutex->owner == self) {
+	if (mutex->owner.load(std::memory_order_relaxed) == self) {
 		if (mutex->type == 2) {
 			if (mutex->count == UINT32_MAX) {
 				return EAGAIN;
@@ -1798,13 +1878,7 @@ static int NativeMutexTrylock(PthreadMutexPrivate* mutex) {
 		return EBUSY;
 	}
 
-	if (mutex->owner != nullptr) {
-		return EBUSY;
-	}
-
-	mutex->owner = self;
-	mutex->count = 1;
-	return OK;
+	return NativeMutexTryTake(mutex, self) ? OK : EBUSY;
 }
 
 static int NativeMutexUnlock(PthreadMutexPrivate* mutex, uint32_t* recurse = nullptr) {
@@ -1813,9 +1887,7 @@ static int NativeMutexUnlock(PthreadMutexPrivate* mutex, uint32_t* recurse = nul
 	auto* self = g_pthread_self;
 	EXIT_NOT_IMPLEMENTED(self == nullptr);
 
-	std::unique_lock lock(mutex->m);
-
-	if (mutex->owner != self) {
+	if (mutex->owner.load(std::memory_order_relaxed) != self) {
 		return EPERM;
 	}
 
@@ -1829,18 +1901,22 @@ static int NativeMutexUnlock(PthreadMutexPrivate* mutex, uint32_t* recurse = nul
 		return OK;
 	}
 
-	if (auto* waiter = mutex->first_waiter) {
-		NativeMutexRemoveWaiter(mutex, waiter);
-		// Transfer ownership in FIFO order before waking the selected waiter.
-		mutex->owner = waiter->thread;
-		mutex->count = 1;
-		if (mutex->pprotocol == PTHREAD_PRIO_INHERIT && mutex->first_waiter != nullptr) {
-			GuestRtBoost(mutex->owner, mutex->first_waiter->thread->attr->guest_priority);
+	if (mutex->starving.load(std::memory_order_seq_cst) != 0) {
+		std::lock_guard lock(mutex->m);
+		if (auto* waiter = mutex->first_waiter; waiter != nullptr && mutex->starving.load(std::memory_order_relaxed) != 0) {
+			// Handoff: the mutex goes to the first waiter without ever being free, so nobody can take it first.
+			mutex->count = 1;
+			mutex->owner.store(waiter->thread, std::memory_order_seq_cst);
+			waiter->cv.notify_one();
+			GuestRtEndBoost(self);
+			return OK;
 		}
-		waiter->cv.notify_one();
-	} else {
-		mutex->owner = nullptr;
-		mutex->count = 0;
+	}
+	mutex->count = 0;
+	mutex->owner.store(nullptr, std::memory_order_seq_cst);
+	if (mutex->waiters.load(std::memory_order_seq_cst) != 0) {
+		std::lock_guard lock(mutex->m);
+		NativeMutexWakeFirst(mutex);
 	}
 	GuestRtEndBoost(self);
 
