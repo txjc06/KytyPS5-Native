@@ -1313,6 +1313,22 @@ int GetActiveControllerId() {
 	return g_players[0] != nullptr ? g_players[0]->GetActiveControllerId() : -1;
 }
 
+bool ActiveControllerIsDualSense() {
+	int id = -1;
+	{
+		Common::LockGuard lock(g_router_mutex);
+		id = g_players[0] != nullptr ? g_players[0]->GetActiveControllerId() : -1;
+	}
+	if (id < 0 || id == HOST_INPUT_CONTROLLER_ID) {
+		return false;
+	}
+	SDL_LockJoysticks();
+	auto*      pad       = SDL_GetGamepadFromID(static_cast<SDL_JoystickID>(id));
+	const bool dualsense = pad != nullptr && SDL_GetGamepadType(pad) == SDL_GAMEPAD_TYPE_PS5;
+	SDL_UnlockJoysticks();
+	return dualsense;
+}
+
 bool IsPlayerConnected(int player) {
 	if (player < 0 || player >= Config::MAX_PLAYERS || g_players[player] == nullptr) {
 		return false;

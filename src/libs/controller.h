@@ -92,6 +92,10 @@ void SetSensor(int id, Sensor sensor, const float* data, uint64_t time_us);
 void ToggleGyroEmulation(int id);
 void ResetInputState();
 int  GetActiveControllerId();
+// True when the active host pad is a DualSense (PS5). A DualShock 4 must not be advertised to the
+// title as a pad with DualSense speaker/vibration ports: GTA VI then feeds those ports and the DS4's
+// Bluetooth output path backs up while its input stops.
+bool ActiveControllerIsDualSense();
 // True when the player has a keyboard or gamepad assigned.
 bool IsPlayerConnected(int player);
 
