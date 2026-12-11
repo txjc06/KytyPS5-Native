@@ -21,8 +21,7 @@ using Libs::Graphics::NativeGpu::TrackerPoint;
 using Libs::Graphics::NativeGpu::WaitCond;
 
 inline bool SameWait(const WaitCond& a, const WaitCond& b) {
-	return a.addr == b.addr && a.ref == b.ref && a.mask == b.mask && a.function == b.function && a.wide == b.wide && a.pfp == b.pfp &&
-	       a.seen == b.seen && a.unmet == b.unmet && a.own == b.own;
+	return a.addr == b.addr && a.ref == b.ref && a.mask == b.mask && a.function == b.function && a.wide == b.wide && a.pfp == b.pfp;
 }
 
 inline bool SamePoint(const TrackerPoint& a, const TrackerPoint& b) {
