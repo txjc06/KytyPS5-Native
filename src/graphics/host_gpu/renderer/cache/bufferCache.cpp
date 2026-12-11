@@ -3,6 +3,7 @@
 #include "common/alignment.h"
 
 #include <bit>
+#include <cstdio>
 #include <cstdlib>
 #if defined(__linux__)
 #include <sys/stat.h>
@@ -111,6 +112,48 @@ void BufferCache::WriteDataBuffer(Buffer& buffer, uint64_t address, const void* 
 		address += chunk;
 		size -= chunk;
 	}
+}
+
+// The staging ring is sized for ordinary uploads. A transfer larger than the ring (a 4K display
+// image read through ObtainBufferForImage is ~32 MiB) otherwise gets a one-time host buffer that is
+// freed only after its submission retires; at one or more per frame these pile up faster than they
+// retire and exhaust host memory. Route such transfers through a second ring, created on the first
+// oversized transfer and grown if a later one is larger, so titles that never upload more than the
+// base ring holds pay nothing for it.
+StreamBuffer& BufferCache::StagingFor(uint64_t size, uint64_t alignment) {
+	constexpr uint64_t LargeStagingMin = 64 * MiB;
+	constexpr uint64_t LargeStagingMax = 256 * MiB;
+	if (size > UINT64_MAX / 2 - alignment) {
+		return m_staging_buffer;
+	}
+	const auto needed = size + alignment;
+	if (needed <= m_staging_buffer.Size()) {
+		return m_staging_buffer;
+	}
+	if (m_large_staging_buffer != nullptr && needed <= m_large_staging_buffer->Size()) {
+		return *m_large_staging_buffer;
+	}
+	// Two transfers in flight before the ring has to wait on the GPU.
+	const auto ring_size = std::max(LargeStagingMin, std::bit_ceil(2 * needed));
+	if (ring_size > LargeStagingMax) {
+		return m_large_staging_buffer != nullptr ? *m_large_staging_buffer : m_staging_buffer;
+	}
+	if (m_large_staging_buffer != nullptr) {
+		// Commands already recorded may still read the old ring.
+		m_scheduler.DeferOperation(
+		    [old = std::move(m_large_staging_buffer)]() mutable { old.reset(); });
+	}
+	m_large_staging_buffer =
+	    std::make_unique<StreamBuffer>(m_graphics, m_scheduler, MemoryUsage::Upload, ring_size);
+	SetVulkanObjectNameF(m_graphics.device, m_large_staging_buffer->Handle(),
+	                     "Large Staging Buffer");
+	std::fprintf(stderr,
+	             "BufferCache: %llu MiB upload exceeds the %llu MiB staging ring; "
+	             "using a %llu MiB ring for such uploads\n",
+	             static_cast<unsigned long long>(size / MiB),
+	             static_cast<unsigned long long>(m_staging_buffer.Size() / MiB),
+	             static_cast<unsigned long long>(ring_size / MiB));
+	return *m_large_staging_buffer;
 }
 
 void BufferCache::Register(BufferId id) {
@@ -471,7 +514,7 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferUploadBytes, total_size);
 
 	const auto source = UploadMemory(
-	    m_graphics, m_scheduler, m_staging_buffer, total_size, 4,
+	    m_graphics, m_scheduler, StagingFor(total_size, 4), total_size, 4,
 	    vk::BufferUsageFlagBits::eTransferSrc, [&](uint8_t* mapped, uint64_t base_offset) {
 		    size_t first = 0;
 		    for (const auto& upload: uploads) {
@@ -671,7 +714,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, u
 		return ObtainBuffer(vaddr, size, false, false);
 	}
 
-	return UploadMemory(m_graphics, m_scheduler, m_staging_buffer, size, 16,
+	return UploadMemory(m_graphics, m_scheduler, StagingFor(size, 16), size, 16,
 	    vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eStorageBuffer,
 	    [&](uint8_t* mapped, uint64_t) {
 		if (!Libs::LibKernel::Memory::TryReadSparseBacking(vaddr, mapped, size)) {

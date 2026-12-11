@@ -102,6 +102,8 @@ private:
 	// path's exported buffers (dma-bufs, imported once each) into a mirror, instead of being read and
 	// uploaded by the CPU. nullptr when that is not possible.
 	Buffer* ObtainNativeImageSource(uint64_t vaddr, uint64_t size);
+	// The staging ring for an upload of `size` bytes: the base ring, or a larger one made on demand.
+	StreamBuffer& StagingFor(uint64_t size, uint64_t alignment);
 	struct ImportedDmabuf {
 		vk::Buffer       buffer;
 		vk::DeviceMemory memory;
@@ -168,6 +170,7 @@ private:
 	StreamBuffer                                      m_stream_buffer;
 	StreamBuffer                                      m_download_buffer;
 	StreamBuffer                                      m_device_buffer;
+	std::unique_ptr<StreamBuffer>                     m_large_staging_buffer;
 	TextureCache&                                     m_texture_cache;
 	uint64_t                                          m_total_used_memory  = 0;
 	uint64_t m_trigger_gc_memory  = 1ull * 1024 * 1024 * 1024;
