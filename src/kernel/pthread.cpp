@@ -1722,8 +1722,19 @@ static void NativeMutexRemoveWaiter(PthreadMutexPrivate* mutex,
 // a contended lock spins briefly before it queues. A waiter that keeps losing to threads that take the mutex again
 // and again (a job loop) would starve, so one that has waited past the starvation limit gets the old handoff: the
 // next unlock gives the mutex straight to the first waiter while any waiter is starving (as Go's sync.Mutex does).
+// Off by default: KYTY_GUEST_MUTEX_FAST=1 turns it on for a title (an open-world title streams harder with it and
+// overflows its AMPR command buffer at load). Off, every waiter is starving from the start: each unlock hands the
+// mutex to the first waiter, in order, and a contended lock does not spin, as before.
 // KYTY_GUEST_MUTEX_SPIN=N: tries before a contended lock sleeps (default 256, 0 sleeps at once).
 // KYTY_GUEST_MUTEX_STARVE_US=N: the starvation limit (default 1000 us).
+static bool GuestMutexFast() {
+	static const bool fast = [] {
+		const char* v = std::getenv("KYTY_GUEST_MUTEX_FAST");
+		return v != nullptr && v[0] == '1';
+	}();
+	return fast;
+}
+
 static int GuestMutexSpin() {
 	static const int spin = [] {
 		const char* v = std::getenv("KYTY_GUEST_MUTEX_SPIN");
@@ -1786,7 +1797,7 @@ static int NativeMutexLock(PthreadMutexPrivate* mutex, KernelUseconds* timeout_u
 	if (timeout_us != nullptr && *timeout_us == 0) {
 		return ETIMEDOUT;
 	}
-	for (int i = GuestMutexSpin(); i > 0; i--) {
+	for (int i = GuestMutexFast() ? GuestMutexSpin() : 0; i > 0; i--) {
 		GuestMutexPause();
 		if (mutex->owner.load(std::memory_order_relaxed) == nullptr && NativeMutexTryTake(mutex, self)) {
 			return OK;
@@ -1807,6 +1818,10 @@ static int NativeMutexLock(PthreadMutexPrivate* mutex, KernelUseconds* timeout_u
 		mutex->first_waiter = &waiter;
 	}
 	mutex->last_waiter = &waiter;
+	if (!GuestMutexFast()) {
+		waiter.starving = true; // handed off in order, as before
+		mutex->starving.fetch_add(1, std::memory_order_seq_cst);
+	}
 	// Seen by an unlock that frees the mutex after this (it then wakes the first waiter), or this thread sees the
 	// mutex free in the take below.
 	mutex->waiters.fetch_add(1, std::memory_order_seq_cst);
