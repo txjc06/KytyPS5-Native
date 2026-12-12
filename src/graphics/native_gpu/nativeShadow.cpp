@@ -4511,11 +4511,29 @@ public:
 		*reinterpret_cast<volatile uint32_t*>(sc + kExitRunOffset)   = 0;
 		__sync_synchronize();
 		static const bool kfd_parallel_env = EnvOn("KYTY_NATIVE_GPU_STOP_KFD_PARALLEL");
-		const bool        kfd_parallel     = watch || kfd_parallel_env;
+		// Whether to destroy the KFD queues here at all. On a stall (watch) the queues are hung: KFD's
+		// destroy_queue_nocpsch_locked then warns "!old" and frees a queue's MQD/GTT-SA without taking it off the
+		// process's list, and process exit frees it again in process_termination_nocpsch -> kfd_gtt_sa_free ->
+		// kfree, a slub double free that takes the kernel down ("kernel BUG at mm/slub.c", 2026-12-11 18:39).
+		// Leaving them to process exit destroys each one exactly once, the way every crashed process does.
+		// KYTY_NATIVE_GPU_STOP_SKIP_KFD=1 skips the teardown on every stop, =0 never skips it; unset skips it only
+		// on a stall (watch).
+		static const char* kfd_skip_env = std::getenv("KYTY_NATIVE_GPU_STOP_SKIP_KFD");
+		const bool         skip_kfd     = kfd_skip_env != nullptr && kfd_skip_env[0] != '\0'
+		                                      ? kfd_skip_env[0] == '1'
+		                                      : watch;
+		const bool        kfd_parallel     = !skip_kfd && (watch || kfd_parallel_env);
 		uint32_t          kfd              = 0;
 		auto              kfd_done         = std::make_shared<std::atomic<bool>>(!kfd_parallel);
 		auto              kfd_count        = std::make_shared<std::atomic<uint32_t>>(0);
 		auto              kfd_ms           = std::make_shared<std::atomic<double>>(0.0);
+		if (skip_kfd) {
+			std::fprintf(stderr,
+			             "native shadow: stop: KFD queues left to process exit (KYTY_NATIVE_GPU_STOP_SKIP_KFD%s): a stalled "
+			             "queue's destroy ioctl frees its MQD twice at exit\n",
+			             kfd_skip_env != nullptr && kfd_skip_env[0] != '\0' ? "=1" : " on a stall");
+			std::fflush(stderr);
+		}
 		if (kfd_parallel) {
 			// Destroy KFD queues alongside releasing the gfx ring so we meet the gfx deadline, then wait
 			// briefly after gfx goes idle so _exit() does not tear down live KFD queues mid-ioctl.
@@ -4648,15 +4666,18 @@ public:
 		                                    std::to_string(static_cast<int>(kfd_ms->load(std::memory_order_relaxed))) + " ms (parallel)")
 		                                 : std::string("KFD queue destroy STILL RUNNING after 500 ms"))
 		                       .c_str()
-		                 : (std::to_string(kfd) + " KFD queues destroyed in " + std::to_string(static_cast<int>((t_kfd - t0) * 1e3)) + " ms")
-		                       .c_str(),
+		                 : skip_kfd
+		                       ? "KFD queues left to process exit"
+		                       : (std::to_string(kfd) + " KFD queues destroyed in " + std::to_string(static_cast<int>((t_kfd - t0) * 1e3)) + " ms")
+		                             .c_str(),
 		             stream_ended ? ", stream chain ended" : "", unfinished, released, idle ? "idle" : "STILL BUSY", gfx_ms);
 		if (stop_summary != nullptr) {
 			char sbuf[384];
 			std::snprintf(sbuf, sizeof(sbuf),
 			              "gfx=%s (%.0f ms) kfd=%s (%u) stream_ended=%d unfinished=%u released=%u gl2_flush=%u%s%s",
-			              idle ? "idle" : "busy", gfx_ms, kfd_finished ? "done" : "pending", kfd, stream_ended ? 1 : 0, unfinished, released,
-			              gl2_flush, first_wait.empty() ? "" : " first_wait=", first_wait.c_str());
+			              idle ? "idle" : "busy", gfx_ms, skip_kfd ? "left-to-exit" : (kfd_finished ? "done" : "pending"), kfd,
+			              stream_ended ? 1 : 0, unfinished, released, gl2_flush, first_wait.empty() ? "" : " first_wait=",
+			              first_wait.c_str());
 			*stop_summary = sbuf;
 		}
 		if (gl2_flush != 0) {
